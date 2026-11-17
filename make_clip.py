@@ -33,7 +33,8 @@ EPILOG = """\
 Which clips fit: a combo has to pass every requirement. Without --hide-stage the stage is drawn, and only
 Battlefield and Dream Land can have their background removed, so only combos there are considered.
 
-The Animelee ISO is looked for in --animelee-iso, then $ANIMELEE_ISO, then ~/Documents/games/*nimelee*.iso.
+--animelee needs the ISO that AlphaSolveVideo's tools/animelee/build-iso.sh builds. Stage-visible Animelee
+renders have only been checked on Dream Land.
 The slp2alpha folder is --slp2alpha, then $SLP2ALPHA_DIR, then ../AlphaSolveVideo/tools/slp2alpha.
 
 Each render gets its own folder under --out-dir, with the two videos and a clip.json describing the combo.
@@ -85,8 +86,8 @@ def build_parser():
     r.add_argument("--static-camera", action="store_true", help="keep the camera still")
     r.add_argument("--scale", type=int, metavar="N", help="internal resolution multiplier (1 = 640x528)")
     r.add_argument("--format", metavar="FORMAT", help="output format (default: mov, ProRes 4444 with alpha)")
-    r.add_argument("--animelee", action="store_true", help="render with the Animelee ISO")
-    r.add_argument("--animelee-iso", metavar="PATH", help="where the Animelee ISO is")
+    r.add_argument("--animelee", action="store_true",
+                   help="render with the Animelee cel-shaded skins (--scale 2 gives cleaner outlines)")
     r.add_argument("--iso", metavar="PATH", help="render with this Melee ISO instead of the Slippi Launcher's")
 
     o = p.add_argument_group("other")
@@ -151,34 +152,29 @@ def scan(data: Path, extra, target: Path):
     os.replace(partial, target)
 
 
-def find_iso(args):
+def find_iso(args, locate):
     if args.animelee and args.iso:
-        raise Fail("--animelee and --iso both pick the ISO; use one")
+        raise Fail("--animelee uses its own ISO, so --iso would be ignored; use one of them")
     if args.iso:
         path = Path(args.iso).expanduser()
         if not path.is_file():
             raise Fail(f"--iso: {path} does not exist")
-        return path.resolve()
-    if not args.animelee:
-        return None
-    for given, what in ((args.animelee_iso, "--animelee-iso"), (os.environ.get("ANIMELEE_ISO"), "$ANIMELEE_ISO")):
-        if given:
-            path = Path(given).expanduser()
-            if not path.is_file():
-                raise Fail(f"{what}: {path} does not exist")
-            return path.resolve()
-    found = sorted((Path.home() / "Documents" / "games").glob("*nimelee*.iso"))
-    if found:
-        return found[0]
-    raise Fail("can't find the Animelee ISO: pass --animelee-iso PATH or set ANIMELEE_ISO")
+        args.iso = str(path.resolve())  # slp2alpha runs from another folder
+    elif args.animelee:
+        try:
+            locate.find_animelee_iso()
+        except locate.NotFound as error:
+            raise Fail(str(error)) from None
+        except AttributeError:
+            raise Fail("this slp2alpha has no --animelee") from None
 
 
 def load_slp2alpha(folder: Path):
     if not (folder / "slp2alpha" / "stages.py").is_file():
         raise Fail(f"slp2alpha isn't in {folder}: pass --slp2alpha DIR or set SLP2ALPHA_DIR")
     sys.path.insert(0, str(folder))
-    from slp2alpha import config, solve, stages
-    return config, solve, stages
+    from slp2alpha import config, locate, solve, stages
+    return config, locate, solve, stages
 
 
 def describe(clip):
@@ -187,7 +183,7 @@ def describe(clip):
             f"{clip['seconds']:g} s, {clip['stage']}")
 
 
-def render_command(args, clip, folder: Path, iso):
+def render_command(args, clip, folder: Path):
     cmd = [sys.executable, "-m", "slp2alpha", "render", clip["file"],
            "--start-frame", str(clip["clipStart"]), "--end-frame", str(clip["clipEnd"]), "--out-dir", str(folder)]
     if args.characters_only:
@@ -195,10 +191,10 @@ def render_command(args, clip, folder: Path, iso):
     if args.hud is not None:
         cmd.append("--hud" if args.hud else "--no-hud")
     for on, flag in ((args.hide_items, "--hide-items"), (args.hide_effects, "--hide-effects"),
-                     (args.static_camera, "--static-camera")):
+                     (args.static_camera, "--static-camera"), (args.animelee, "--animelee")):
         if on:
             cmd.append(flag)
-    for value, flag in ((args.scale, "--scale"), (args.format, "--format"), (iso, "--iso")):
+    for value, flag in ((args.scale, "--scale"), (args.format, "--format"), (args.iso, "--iso")):
         if value is not None:
             cmd += [flag, str(value)]
     return cmd + args.render_extra
@@ -216,9 +212,9 @@ def new_folder(parent: Path, clip) -> Path:
 def run(args):
     if (args.hide_items or args.hide_effects) and not args.characters_only:
         raise Fail("--hide-items and --hide-effects need --hide-stage (with the stage drawn, items and effects stay)")
-    iso = find_iso(args)
     slp2alpha = Path(args.slp2alpha or os.environ.get("SLP2ALPHA_DIR") or DEFAULT_SLP2ALPHA).expanduser().resolve()
-    config, solve, stages = load_slp2alpha(slp2alpha)
+    config, locate, solve, stages = load_slp2alpha(slp2alpha)
+    find_iso(args, locate)
     if args.scale is not None and args.scale not in config.EFB_SCALE_FOR:
         raise Fail(f"--scale must be one of {', '.join(map(str, sorted(config.EFB_SCALE_FOR)))}")
     if args.format is not None and args.format not in solve.FORMATS:
@@ -252,10 +248,10 @@ def run(args):
 
     out_parent = Path(args.out_dir).expanduser().resolve()
     if args.dry_run:
-        print("Would run, in " + str(slp2alpha) + ":\n  " + shlex.join(render_command(args, clip, out_parent / "<new folder>", iso)))
+        print("Would run, in " + str(slp2alpha) + ":\n  " + shlex.join(render_command(args, clip, out_parent / "<new folder>")))
         return 0
     folder = new_folder(out_parent, clip)
-    cmd = render_command(args, clip, folder, iso)
+    cmd = render_command(args, clip, folder)
     done = subprocess.run(cmd, cwd=slp2alpha, env={**os.environ, "PYTHONUNBUFFERED": "1"})
     videos = sorted(folder.glob("fullTransparent*")) + sorted(folder.glob("alphaMap*"))
     if done.returncode or not videos:
