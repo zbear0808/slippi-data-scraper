@@ -1,0 +1,8 @@
+{
+  "name": "slippi-data-scraper",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@slippi/slippi-js": "^9.1.3"
+  }
+}
