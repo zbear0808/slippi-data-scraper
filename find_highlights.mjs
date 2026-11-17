@@ -24,10 +24,12 @@ Which combos
   --max-repeat N     skip combos that land the same move more than N times in a row, which are wobbling, jab locks
                      and other infinites; 0 allows them (default 8)
   --min-damage N     at least N percent dealt (default 0)
+  --min-seconds N    at least N seconds long (default: any length)
   --max-seconds N    at most N seconds long (default: any length)
   --kills-only       only combos that end in a KO
   --attacker NAMES   only combos by these characters, e.g. puff,kirby
   --victim NAMES     only combos on these characters
+  --stage NAMES      only on these stages, e.g. battlefield,dl (also bf, fd, fod, ps, ys, or a full stage name)
 
 Output
   -o, --out FILE     where to write the list (default highlights.json)
@@ -63,7 +65,16 @@ const longestRepeat = (list) => {
 
 const SHORT_NAMES = new Map(characters.getAllCharacters().map((c) => [c.name, c.shortName]));
 const round = (x) => Math.round(x * 10) / 10;
-const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+const norm = (s) => s.normalize("NFD").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+const STAGE_ALIASES = {
+  2: ["Fountain of Dreams", "fod", "fountain"],
+  3: ["Pokemon Stadium", "ps", "stadium"],
+  8: ["Yoshi's Story", "ys", "yoshis"],
+  28: ["Dream Land", "dl"],
+  31: ["Battlefield", "bf"],
+  32: ["Final Destination", "fd"],
+};
 
 function describe(player, metadata) {
   const names = metadata?.players?.[player.playerIndex]?.names;
@@ -82,6 +93,11 @@ function analyze(file, options) {
   const settings = game.getSettings();
   if (!settings || settings.players.length !== 2) return { skipped: "not a 1v1 game" };
   if (settings.players.some((p) => p.type !== 0)) return { skipped: "has a CPU player" };
+  // computing the stats is most of the work, so skip games that can't contain what is wanted
+  if (options.stages && !options.stages.includes(settings.stageId)) return { combos: 0, highlights: [] };
+  const present = settings.players.map((p) => p.characterId);
+  if (options.attackers && !present.some((id) => options.attackers.includes(id))) return { combos: 0, highlights: [] };
+  if (options.victims && !present.some((id) => options.victims.includes(id))) return { combos: 0, highlights: [] };
   const stats = game.getStats();
   if (!stats) return { skipped: "no stats" };
   const metadata = game.getMetadata();
@@ -103,7 +119,7 @@ function analyze(file, options) {
     const seconds = (endFrame - combo.startFrame) / 60;
     const endPercent = combo.endPercent ?? combo.currentPercent;
     const damage = round(endPercent - combo.startPercent);
-    if (damage < options.minDamage || seconds > options.maxSeconds) continue;
+    if (damage < options.minDamage || seconds < options.minSeconds || seconds > options.maxSeconds) continue;
 
     highlights.push({
       file: path.resolve(file),
@@ -111,6 +127,7 @@ function analyze(file, options) {
       endFrame,
       clipStart: Math.max(combo.startFrame - options.padBefore, Frames.FIRST + 1),
       clipEnd: Math.min(endFrame + options.padAfter, stats.lastFrame),
+      lastFrame: stats.lastFrame,
       seconds: round(seconds),
       damage,
       startPercent: round(combo.startPercent),
@@ -122,6 +139,7 @@ function analyze(file, options) {
       attacker: describe(attacker, metadata),
       victim: describe(victim, metadata),
       stage: settings.stageId == null ? "Unknown" : stages.getStageName(settings.stageId),
+      stageId: settings.stageId ?? null,
       moveList: combo.moves.map((move) => moves.getMoveShortName(move.moveId)),
     });
   }
@@ -167,6 +185,22 @@ function characterIds(list) {
       const id = lookup.get(norm(name));
       if (id === undefined) {
         throw new UsageError(`unknown character "${name.trim()}"; use one of: ${all.map((c) => c.shortName).join(", ")}`);
+      }
+      return id;
+    });
+}
+
+function stageIds(list) {
+  const lookup = new Map(stages.getStages().map((stage) => [norm(stage.name), stage.id]));
+  for (const [id, names] of Object.entries(STAGE_ALIASES)) for (const name of names) lookup.set(norm(name), Number(id));
+  return list
+    .split(",")
+    .filter((name) => name.trim())
+    .map((name) => {
+      const id = lookup.get(norm(name));
+      if (id === undefined) {
+        const legal = Object.values(STAGE_ALIASES).map(([full, short]) => `${full} (${short})`);
+        throw new UsageError(`unknown stage "${name.trim()}"; use one of: ${legal.join(", ")}`);
       }
       return id;
     });
@@ -223,10 +257,12 @@ function parseCommandLine() {
         "min-moves": { type: "string" },
         "max-repeat": { type: "string" },
         "min-damage": { type: "string" },
+        "min-seconds": { type: "string" },
         "max-seconds": { type: "string" },
         "kills-only": { type: "boolean" },
         attacker: { type: "string" },
         victim: { type: "string" },
+        stage: { type: "string" },
         out: { type: "string", short: "o", default: "highlights.json" },
         sort: { type: "string", default: "damage" },
         top: { type: "string" },
@@ -253,10 +289,12 @@ async function main() {
     minMoves: whole("min-moves", values["min-moves"], 5),
     maxRepeat: whole("max-repeat", values["max-repeat"], 8) || Infinity,
     minDamage: whole("min-damage", values["min-damage"], 0),
+    minSeconds: whole("min-seconds", values["min-seconds"], 0),
     maxSeconds: whole("max-seconds", values["max-seconds"], Infinity),
     killsOnly: Boolean(values["kills-only"]),
     attackers: values.attacker && characterIds(values.attacker),
     victims: values.victim && characterIds(values.victim),
+    stages: values.stage && stageIds(values.stage),
     padBefore: whole("pad-before", values["pad-before"], 90),
     padAfter: whole("pad-after", values["pad-after"], 60),
   };
