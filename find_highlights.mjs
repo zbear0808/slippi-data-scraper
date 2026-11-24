@@ -15,25 +15,39 @@ const SCRIPT = fileURLToPath(import.meta.url);
 
 const USAGE = `Usage: node find_highlights.mjs [REPLAY_OR_FOLDER ...] [options]
 
-Finds combos in Slippi replays (1v1, no CPUs) and writes the best ones to a JSON file, with the frames they
-start and end on. Without a folder it scans data/ next to this script. A replay that is stored twice (the
+Finds highlights in Slippi replays (1v1, no CPUs) and writes the best ones to a JSON file, with the frames
+they start and end on. Without a folder it scans data/ next to this script. A replay that is stored twice (the
 dataset files every game under both characters) is scanned once.
 
-Which combos
-  --min-moves N      at least N moves landed; a move that hits several times, like Fox's drill, counts once (default 5)
+What kind (--type, one or more, comma separated; default combo)
+  combo              a string of hits the opponent can't escape (slippi-js's combos)
+  zero-to-death      one punish takes a whole stock, from 0%
+  edgeguard          a KO punish that starts while the opponent is offstage (past the ledge or below it), and
+                     ends before they stand on the stage again
+  early-kill         a KO at a low percent (--kill-percent, default 60)
+  comeback           the game-winning KO, by a player who was 2 or more stocks behind earlier in the game
+  all                every kind
+The kinds other than combo are punishes (slippi-js's conversions): they go on while the opponent is
+recovering or out of stun for up to 45 frames, so they include the hits that finish an edgeguard. A moment
+that is a combo and also another kind is listed once, over the punish's frames, with every kind it is.
+
+Which ones
+  --min-moves N      at least N moves landed; a move that hits several times, like Fox's drill, counts once
+                     (default 5 for combos, 1 for the other kinds)
   --max-repeat N     skip combos that land the same move more than N times in a row, which are wobbling, jab locks
                      and other infinites; 0 allows them (default 8)
   --min-damage N     at least N percent dealt (default 0)
   --min-seconds N    at least N seconds long (default: any length)
   --max-seconds N    at most N seconds long (default: any length)
-  --kills-only       only combos that end in a KO
+  --kills-only       only combos that end in a KO (the other kinds always do)
+  --kill-percent N   early-kill: the opponent's percent at the KO is at most N (default 60)
   --attacker NAMES   only combos by these characters, e.g. puff,kirby
   --victim NAMES     only combos on these characters
   --stage NAMES      only on these stages, e.g. battlefield,dl (also bf, fd, fod, ps, ys, or a full stage name)
 
 Output
   -o, --out FILE     where to write the list (default highlights.json)
-  --sort KEY         damage (default), moves, hits or seconds
+  --sort KEY         damage (default), moves, hits, seconds, or kill-percent (lowest first)
   --top N            keep the best N; 0 keeps all (default 100)
   --pad-before N     frames before the combo that clipStart starts at (default 90)
   --pad-after N      frames after the combo that clipEnd stops at (default 60)
@@ -49,7 +63,23 @@ const SORTS = {
   moves: (a, b) => b.moves - a.moves || b.damage - a.damage,
   hits: (a, b) => b.hits - a.hits || b.damage - a.damage,
   seconds: (a, b) => b.seconds - a.seconds || b.damage - a.damage,
+  "kill-percent": (a, b) => (a.killPercent ?? Infinity) - (b.killPercent ?? Infinity) || b.damage - a.damage,
 };
+
+const TYPES = ["combo", "zero-to-death", "edgeguard", "early-kill", "comeback"];
+
+// The ledges of the legal stages, (x, y) of the right one (the left is at -x), as tools/logo-stage/stagedata.py
+// in AlphaSolveVideo reads them from the stage files on a Melee 1.02 ISO.
+const LEDGES = {
+  2: [63.348, 0.624],
+  3: [87.75, 0],
+  8: [56, -3.5],
+  28: [77.271, 0.009],
+  31: [68.4, 0],
+  32: [85.566, 0],
+};
+// below the ledge by more than this counts as offstage, even between the ledges (under the stage)
+const BELOW_LEDGE = 5;
 
 class UsageError extends Error {}
 
@@ -88,62 +118,136 @@ function describe(player, metadata) {
   };
 }
 
+// Who lost the game (every one of their stocks), the frame of the KO that took the last one, and how many stocks
+// the winner was behind at the worst point. null when the game didn't end on stocks (a quit-out, the timer).
+function gameWinner(settings, stats) {
+  const kos = stats.stocks.filter((stock) => stock.endFrame != null).sort((a, b) => a.endFrame - b.endFrame);
+  const losers = settings.players.filter((p) => kos.filter((k) => k.playerIndex === p.playerIndex).length >= (p.startStocks ?? 4));
+  if (losers.length !== 1) return null;
+  const loser = losers[0].playerIndex;
+  let lostByLoser = 0;
+  let lostByWinner = 0;
+  let deficit = 0;
+  for (const ko of kos) {
+    if (ko.playerIndex === loser) lostByLoser++;
+    else lostByWinner++;
+    deficit = Math.max(deficit, lostByWinner - lostByLoser);
+  }
+  return { loser, lastKoFrame: kos.filter((k) => k.playerIndex === loser).at(-1).endFrame, deficit };
+}
+
 function analyze(file, options) {
   const game = new SlippiGame(readFileSync(file));
   const settings = game.getSettings();
   if (!settings || settings.players.length !== 2) return { skipped: "not a 1v1 game" };
   if (settings.players.some((p) => p.type !== 0)) return { skipped: "has a CPU player" };
   // computing the stats is most of the work, so skip games that can't contain what is wanted
-  if (options.stages && !options.stages.includes(settings.stageId)) return { combos: 0, highlights: [] };
+  if (options.stages && !options.stages.includes(settings.stageId)) return { combos: 0, kos: 0, highlights: [] };
   const present = settings.players.map((p) => p.characterId);
-  if (options.attackers && !present.some((id) => options.attackers.includes(id))) return { combos: 0, highlights: [] };
-  if (options.victims && !present.some((id) => options.victims.includes(id))) return { combos: 0, highlights: [] };
+  if (options.attackers && !present.some((id) => options.attackers.includes(id))) return { combos: 0, kos: 0, highlights: [] };
+  if (options.victims && !present.some((id) => options.victims.includes(id))) return { combos: 0, kos: 0, highlights: [] };
   const stats = game.getStats();
   if (!stats) return { skipped: "no stats" };
   const metadata = game.getMetadata();
   const playerAt = (index) => settings.players.find((p) => p.playerIndex === index);
 
-  const highlights = [];
-  for (const combo of stats.combos) {
+  const frames = game.getFrames();
+  const ledge = LEDGES[settings.stageId];
+  const offstage = (index, frame) => {
+    const post = frames[frame]?.players?.[index]?.post;
+    if (!ledge || post?.positionX == null || post?.positionY == null) return false;
+    return Math.abs(post.positionX) > ledge[0] || post.positionY < ledge[1] - BELOW_LEDGE;
+  };
+  // standing on the stage again (or a platform), between the ledges: the edgeguard failed, whatever came next
+  const landed = (index, from, to) => {
+    for (let frame = from; frame <= to; frame++) {
+      const post = frames[frame]?.players?.[index]?.post;
+      if (post?.isAirborne === false && !offstage(index, frame)) return true;
+    }
+    return false;
+  };
+  const winner = gameWinner(settings, stats);
+  const entry = (punish, types, extra) => {
     // slippi-js's playerIndex is the player being hit
-    const attacker = playerAt(combo.lastHitBy);
-    const victim = playerAt(combo.playerIndex);
-    if (!attacker || !victim || combo.moves.length < options.minMoves) continue;
-    if (options.killsOnly && !combo.didKill) continue;
-    const repeat = longestRepeat(combo.moves);
-    if (repeat > options.maxRepeat) continue;
-    if (options.attackers && !options.attackers.includes(attacker.characterId)) continue;
-    if (options.victims && !options.victims.includes(victim.characterId)) continue;
-
-    const endFrame = combo.endFrame ?? stats.lastFrame;
-    const seconds = (endFrame - combo.startFrame) / 60;
-    const endPercent = combo.endPercent ?? combo.currentPercent;
-    const damage = round(endPercent - combo.startPercent);
-    if (damage < options.minDamage || seconds < options.minSeconds || seconds > options.maxSeconds) continue;
-
-    highlights.push({
+    const attacker = playerAt(punish.lastHitBy);
+    const victim = playerAt(punish.playerIndex);
+    if (!attacker || !victim) return null;
+    const endFrame = punish.endFrame ?? stats.lastFrame;
+    const endPercent = punish.endPercent ?? punish.currentPercent;
+    return {
       file: path.resolve(file),
-      startFrame: combo.startFrame,
+      type: types[0],
+      types,
+      startFrame: punish.startFrame,
       endFrame,
-      clipStart: Math.max(combo.startFrame - options.padBefore, Frames.FIRST + 1),
+      clipStart: Math.max(punish.startFrame - options.padBefore, Frames.FIRST + 1),
       clipEnd: Math.min(endFrame + options.padAfter, stats.lastFrame),
       lastFrame: stats.lastFrame,
-      seconds: round(seconds),
-      damage,
-      startPercent: round(combo.startPercent),
+      seconds: round((endFrame - punish.startFrame) / 60),
+      damage: round(endPercent - punish.startPercent),
+      startPercent: round(punish.startPercent),
       endPercent: round(endPercent),
-      moves: combo.moves.length,
-      longestRepeat: repeat,
-      hits: combo.moves.reduce((sum, move) => sum + move.hitCount, 0),
-      didKill: combo.didKill,
+      ...(punish.didKill && { killPercent: round(endPercent) }),
+      moves: punish.moves.length,
+      longestRepeat: longestRepeat(punish.moves),
+      hits: punish.moves.reduce((sum, move) => sum + move.hitCount, 0),
+      didKill: punish.didKill,
+      ...extra,
       attacker: describe(attacker, metadata),
       victim: describe(victim, metadata),
       stage: settings.stageId == null ? "Unknown" : stages.getStageName(settings.stageId),
       stageId: settings.stageId ?? null,
-      moveList: combo.moves.map((move) => moves.getMoveShortName(move.moveId)),
+      moveList: punish.moves.map((move) => moves.getMoveShortName(move.moveId)),
+      attackerId: attacker.characterId,
+      victimId: victim.characterId,
+    };
+  };
+
+  // a highlight passes the filters on its own, as the kind it is: combos need 5 moves by default, the rest 1
+  const passes = (h, isCombo) => {
+    if (!h) return false;
+    const minMoves = options.minMoves ?? (isCombo ? 5 : 1);
+    if (h.moves < minMoves || h.longestRepeat > options.maxRepeat) return false;
+    if (options.attackers && !options.attackers.includes(h.attackerId)) return false;
+    if (options.victims && !options.victims.includes(h.victimId)) return false;
+    return h.damage >= options.minDamage && h.seconds >= options.minSeconds && h.seconds <= options.maxSeconds;
+  };
+  const combos = !options.types.includes("combo") ? [] : stats.combos
+    .filter((c) => !options.killsOnly || c.didKill)
+    .map((c) => ({ source: c, h: entry(c, ["combo"], {}) }))
+    .filter(({ h }) => passes(h, true));
+
+  const listed = [];
+  const merged = new Set();
+  for (const punish of stats.conversions) {
+    if (!punish.didKill) continue;
+    const types = [];
+    if (punish.startPercent < 1) types.push("zero-to-death");
+    // offstage where the punish starts (the first hit or grab, not its first damage: a grab at the ledge that
+    // throws the opponent off is a punish onstage), and never back on the stage before the KO
+    if (offstage(punish.playerIndex, punish.startFrame) &&
+        !landed(punish.playerIndex, punish.startFrame, punish.endFrame ?? stats.lastFrame)) types.push("edgeguard");
+    if ((punish.endPercent ?? punish.currentPercent) <= options.killPercent) types.push("early-kill");
+    const winning = Boolean(winner) && punish.playerIndex === winner.loser && Math.abs(punish.endFrame - winner.lastKoFrame) <= 1;
+    if (winning && winner.deficit >= 2) types.push("comeback");
+    const wanted = types.filter((type) => options.types.includes(type));
+    if (!wanted.length) continue;
+    const h = entry(punish, wanted, {
+      openingType: punish.openingType,
+      gameWinner: winning,
+      ...(winning && { stocksBehind: winner.deficit }),
     });
+    if (!passes(h, false)) continue;
+    // a combo highlight inside this punish is the same moment: list it once, over the punish's frames
+    const inside = combos.filter(({ source: c }) => c.playerIndex === punish.playerIndex &&
+      c.startFrame >= punish.startFrame && c.startFrame <= h.endFrame);
+    if (inside.length) h.types.push("combo");
+    inside.forEach((c) => merged.add(c));
+    listed.push(h);
   }
-  return { combos: stats.combos.length, highlights };
+  for (const c of combos) if (!merged.has(c)) listed.push(c.h);
+  const highlights = listed.map(({ attackerId, victimId, ...out }) => out);
+  return { combos: stats.combos.length, kos: stats.conversions.filter((c) => c.didKill).length, highlights };
 }
 
 function findReplays(target) {
@@ -188,6 +292,16 @@ function characterIds(list) {
       }
       return id;
     });
+}
+
+function highlightTypes(list) {
+  const asked = list.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const out = asked.includes("all") ? TYPES : asked;
+  const unknown = out.filter((t) => !TYPES.includes(t));
+  if (unknown.length || !out.length) {
+    throw new UsageError(`unknown --type "${unknown.join(",") || list}"; use one or more of: ${TYPES.join(", ")}, all`);
+  }
+  return [...new Set(out)];
 }
 
 function stageIds(list) {
@@ -237,14 +351,16 @@ function scan(files, options, jobs, onProgress) {
 
 function printTable(rows) {
   const short = (p) => SHORT_NAMES.get(p.character) ?? p.character;
-  console.log("   # damage moves hits  secs KO  attacker -> victim          frames         replay");
+  console.log("   # kind                damage moves  secs  KO at  attacker -> victim     frames        replay");
   for (const h of rows) {
     const file = path.basename(h.file);
+    const kind = h.types.join(",");
     console.log(
-      `${String(h.rank).padStart(4)} ${`${h.damage}%`.padStart(6)} ${String(h.moves).padStart(5)} ${String(h.hits).padStart(4)} ` +
-        `${h.seconds.toFixed(1).padStart(5)} ${(h.didKill ? "KO" : "").padEnd(3)} ` +
-        `${`${short(h.attacker)} -> ${short(h.victim)}`.padEnd(24)} ${`${h.startFrame}-${h.endFrame}`.padEnd(14)} ` +
-        `${file.length > 44 ? `${file.slice(0, 43)}…` : file}`,
+      `${String(h.rank).padStart(4)} ${(kind.length > 19 ? `${kind.slice(0, 18)}…` : kind).padEnd(19)} ` +
+        `${`${h.damage}%`.padStart(6)} ${String(h.moves).padStart(5)} ${h.seconds.toFixed(1).padStart(5)} ` +
+        `${(h.didKill ? `${Math.round(h.killPercent)}%` : "").padStart(6)}  ` +
+        `${`${short(h.attacker)} -> ${short(h.victim)}`.padEnd(22)} ${`${h.startFrame}-${h.endFrame}`.padEnd(13)} ` +
+        `${file.length > 40 ? `${file.slice(0, 39)}…` : file}`,
     );
   }
 }
@@ -260,6 +376,8 @@ function parseCommandLine() {
         "min-seconds": { type: "string" },
         "max-seconds": { type: "string" },
         "kills-only": { type: "boolean" },
+        type: { type: "string", default: "combo" },
+        "kill-percent": { type: "string" },
         attacker: { type: "string" },
         victim: { type: "string" },
         stage: { type: "string" },
@@ -286,7 +404,9 @@ async function main() {
   }
   if (!(values.sort in SORTS)) throw new UsageError(`--sort must be one of: ${Object.keys(SORTS).join(", ")}`);
   const options = {
-    minMoves: whole("min-moves", values["min-moves"], 5),
+    types: highlightTypes(values.type),
+    killPercent: whole("kill-percent", values["kill-percent"], 60),
+    minMoves: values["min-moves"] === undefined ? undefined : whole("min-moves", values["min-moves"]),
     maxRepeat: whole("max-repeat", values["max-repeat"], 8) || Infinity,
     minDamage: whole("min-damage", values["min-damage"], 0),
     minSeconds: whole("min-seconds", values["min-seconds"], 0),
@@ -331,10 +451,12 @@ async function main() {
 
   const seconds = ((Date.now() - started) / 1000).toFixed(0);
   const combos = results.reduce((sum, r) => sum + (r.combos ?? 0), 0);
+  const kos = results.reduce((sum, r) => sum + (r.kos ?? 0), 0);
   const scanned = results.length - failed.length - Object.values(skipped).reduce((a, b) => a + b, 0);
   const wrote = kept.length === all.length ? `all ${kept.length}` : `the best ${kept.length}`;
   console.error(
-    `Scanned ${scanned} replays in ${seconds} s: ${combos} combos, ${all.length} match the filters. ` +
+    `Scanned ${scanned} replays in ${seconds} s: ${combos} combos and ${kos} KO punishes, ${all.length} highlights ` +
+      `match (${options.types.join(", ")}). ` +
       (kept.length ? `Wrote ${wrote}, sorted by ${values.sort}, to ${values.out}.` : `Wrote an empty list to ${values.out}.`),
   );
   for (const [reason, count] of Object.entries(skipped)) console.error(`  skipped ${count}: ${reason}`);

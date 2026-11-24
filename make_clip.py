@@ -2,6 +2,7 @@
 """Pick a random combo that fits the requirements and turn it into a finished video with slp2video.
 
     ./make_clip.py --attacker puff --kills-only --characters-only --animelee
+    ./make_clip.py --type edgeguard,early-kill --attacker kirby --keep-background
     ./make_clip.py --attacker kirby --kills-only --model logo --crt --format mp4
     ./make_clip.py --stage bf,dl --min-damage 60 --dry-run        # only say which clip and command
 
@@ -31,6 +32,7 @@ FINDER = HERE / "find_highlights.mjs"
 CACHE = HERE / "cache"
 DEFAULT_ALPHASOLVE = HERE.parent / "AlphaSolveVideo"
 BATTLEFIELD, YOSHIS_STORY = 31, 8
+KINDS = ("combo", "zero-to-death", "edgeguard", "early-kill", "comeback")
 # slp2video hands these to slp2alpha, which runs in its own folder, so a relative path would break there
 CHILD_PATH_FLAGS = ("--iso", "--dolphin", "--ffmpeg")
 
@@ -71,12 +73,15 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    g = p.add_argument_group("which combo")
+    g = p.add_argument_group("which highlight")
+    g.add_argument("--type", metavar="KINDS",
+                   help="combo (default), zero-to-death, edgeguard, early-kill, comeback, or all; several with commas")
+    g.add_argument("--kill-percent", type=count, metavar="N", help="early-kill: KO at N percent or less (default: 60)")
     g.add_argument("--attacker", metavar="NAMES", help="characters landing the combo, e.g. puff,kirby")
     g.add_argument("--victim", metavar="NAMES", help="characters it lands on")
     g.add_argument("--stage", metavar="NAMES", help="stages, e.g. bf,dl,fd,ps,fod,ys")
     g.add_argument("--kills-only", action="store_true", help="only combos that end in a KO")
-    g.add_argument("--min-moves", type=count, metavar="N", help="at least N moves landed (default: 5)")
+    g.add_argument("--min-moves", type=count, metavar="N", help="at least N moves landed (default: 5 for combos, 1 otherwise)")
     g.add_argument("--max-repeat", type=count, metavar="N",
                    help="skip combos repeating one move more than N times in a row (default: 8; 0 allows them)")
     g.add_argument("--min-damage", type=count, metavar="N", help="at least N percent")
@@ -97,9 +102,19 @@ def build_parser():
     return p
 
 
+def check_kinds(text):
+    if text is None:
+        return
+    asked = [kind.strip().lower() for kind in text.split(",") if kind.strip()]
+    unknown = [kind for kind in asked if kind not in KINDS + ("all",)]
+    if unknown or not asked:
+        raise Fail(f"unknown --type {','.join(unknown) or text!r}; use one or more of: {', '.join(KINDS)}, all")
+
+
 def finder_args(args):
     out = []
-    for flag, value in (("--attacker", args.attacker), ("--victim", args.victim), ("--stage", args.stage),
+    for flag, value in (("--type", args.type), ("--kill-percent", args.kill_percent),
+                        ("--attacker", args.attacker), ("--victim", args.victim), ("--stage", args.stage),
                         ("--min-moves", args.min_moves), ("--max-repeat", args.max_repeat),
                         ("--min-damage", args.min_damage), ("--min-seconds", args.min_seconds),
                         ("--max-seconds", args.max_seconds), ("--pad-before", args.pad_before),
@@ -148,7 +163,7 @@ def find_combos(data: Path, extra, rescan: bool):
         raise Fail("node isn't installed (needed to read the replays)")
     CACHE.mkdir(exist_ok=True)
     partial = cached.with_suffix(".tmp")
-    print("Scanning the replays for matching combos; the result is kept in cache/.", file=sys.stderr)
+    print("Scanning the replays for matching highlights; the result is kept in cache/.", file=sys.stderr)
     done = subprocess.run([node, str(FINDER), str(data), *extra, "--top", "0", "-o", str(partial)],
                           cwd=HERE, stdout=subprocess.DEVNULL)
     if done.returncode:
@@ -159,7 +174,10 @@ def find_combos(data: Path, extra, rescan: bool):
 
 def describe(clip):
     who = f"{clip['attacker']['character']} -> {clip['victim']['character']}"
-    return (f"{who}{' (KO)' if clip['didKill'] else ''}, {clip['moves']} moves, {clip['damage']:g}%, "
+    kinds = clip.get("types") or ["combo"]
+    ko = f", KO at {clip['killPercent']:g}%" if clip.get("didKill") and "killPercent" in clip else " (KO)" if clip["didKill"] else ""
+    behind = f", from {clip['stocksBehind']} stocks behind" if "comeback" in kinds else ""
+    return (f"{' + '.join(kinds)}: {who}, {clip['moves']} moves, {clip['damage']:g}%{ko}{behind}, "
             f"{clip['seconds']:g} s, {clip['stage']}")
 
 
@@ -300,6 +318,7 @@ def new_folder(parent: Path, clip) -> Path:
 
 # ---------------------------------------------------------------- the command
 def run(args, forwarded, passthrough):
+    check_kinds(args.type)
     root = Path(args.alphasolve or os.environ.get("ALPHASOLVE_DIR") or DEFAULT_ALPHASOLVE).expanduser().resolve()
     video_argv = absolute_child_paths((["--characters-only"] if args.hide_stage else []) + forwarded)
     video = Video(load_slp2video(root), video_argv, passthrough)
@@ -312,14 +331,14 @@ def run(args, forwarded, passthrough):
     fitting = [c for c in combos if video.fits(c.get("stageId"))]
     if not fitting:
         if combos:
-            raise Fail(f"{len(combos)} combos fit the requirements, but {video.why_none({c.get('stageId') for c in combos})}")
-        raise Fail("no combos fit those requirements; loosen them (a lower --min-moves or --min-damage, say)")
+            raise Fail(f"{len(combos)} highlights fit the requirements, but {video.why_none({c.get('stageId') for c in combos})}")
+        raise Fail("nothing fits those requirements; loosen them (a lower --min-moves or --min-damage, say)")
 
     clip = random.Random(args.seed).choice(fitting)
     left_out = len(combos) - len(fitting)
     note = f" ({left_out} more are on stages that can't be rendered this way)" if left_out else ""
-    print(f"{len(fitting)} combos fit{note}. Picked: {describe(clip)}", file=sys.stderr)
-    print(f"  {Path(clip['file']).name}: combo frames {clip['startFrame']} to {clip['endFrame']}, "
+    print(f"{len(fitting)} highlights fit{note}. Picked {describe(clip)}", file=sys.stderr)
+    print(f"  {Path(clip['file']).name}: frames {clip['startFrame']} to {clip['endFrame']}, "
           f"clip {clip['clipStart']} to {clip['clipEnd']}", file=sys.stderr)
     print(f"  as {video.what()}", file=sys.stderr)
 
