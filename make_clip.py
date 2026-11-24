@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Pick a random combo that fits the requirements and render it to a transparent video.
+"""Pick a random combo that fits the requirements and turn it into a finished video with slp2video.
 
-    ./make_clip.py --attacker puff --kills-only --min-moves 6 --hide-stage --static-camera
-    ./make_clip.py --stage bf,dl --animelee --scale 2
-    ./make_clip.py --attacker kirby --hide-stage --dry-run        # only say which clip it would render
+    ./make_clip.py --attacker puff --kills-only --characters-only --animelee
+    ./make_clip.py --attacker kirby --kills-only --model logo --crt --format mp4
+    ./make_clip.py --stage bf,dl --min-damage 60 --dry-run        # only say which clip and command
 
-The requirements go to find_highlights.mjs, which scans the replays (a minute or so, then cached in
-cache/). One of the matching combos is picked at random and rendered with AlphaSolveVideo's slp2alpha.
-Everything after "--" goes to `slp2alpha render` as it is.
+The options for the combo are this script's. Every other option goes to AlphaSolveVideo's slp2video
+(tools/slp2video/slp2video.py --help lists them), which runs the render, the model, the composite and the CRT,
+and writes one finished file. The replays are scanned for matching combos by find_highlights.mjs the first time
+a set of requirements is used (15 seconds to 3 minutes), and the matches are kept in cache/.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shlex
 import shutil
 import subprocess
@@ -27,17 +29,24 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 FINDER = HERE / "find_highlights.mjs"
 CACHE = HERE / "cache"
-DEFAULT_SLP2ALPHA = HERE.parent / "AlphaSolveVideo" / "tools" / "slp2alpha"
+DEFAULT_ALPHASOLVE = HERE.parent / "AlphaSolveVideo"
+BATTLEFIELD, YOSHIS_STORY = 31, 8
+# slp2video hands these to slp2alpha, which runs in its own folder, so a relative path would break there
+CHILD_PATH_FLAGS = ("--iso", "--dolphin", "--ffmpeg")
 
 EPILOG = """\
-Which clips fit: a combo has to pass every requirement. Without --hide-stage the stage is drawn, and only
-Battlefield and Dream Land can have their background removed, so only combos there are considered.
+slp2video's options, for how it looks (all of them: tools/slp2video/slp2video.py --help):
+  --characters-only (or --hide-stage)  no stage     --keep-background  the game as it looks, opaque
+  --model FILE / --model logo   a 3D model instead of the stage     --animelee   cel-shaded skins
+  --static-camera   --crt   --bg-color HEX   --format mov|mp4   --scale N   --hud/--no-hud   -o FILE
+Options after a lone "--" go on to slp2alpha render.
 
---animelee needs the ISO that AlphaSolveVideo's tools/animelee/build-iso.sh builds. Stage-visible Animelee
-renders have only been checked on Dream Land.
-The slp2alpha folder is --slp2alpha, then $SLP2ALPHA_DIR, then ../AlphaSolveVideo/tools/slp2alpha.
+A combo is only picked where slp2video can render it the way you asked: with the stage drawn, Battlefield
+and Dream Land (the stages whose background can be removed); with --shy-guy-sprite, Yoshi's Story; with
+--model, the six legal stages; with --characters-only or --keep-background, any stage.
 
-Each render gets its own folder under --out-dir, with the two videos and a clip.json describing the combo.
+Each clip goes to its own folder under --out-dir: the finished video and clip.json (the combo, the command).
+AlphaSolveVideo is --alphasolve, then $ALPHASOLVE_DIR, then ../AlphaSolveVideo.
 """
 
 
@@ -62,40 +71,29 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    g = p.add_argument_group("which clip")
+    g = p.add_argument_group("which combo")
     g.add_argument("--attacker", metavar="NAMES", help="characters landing the combo, e.g. puff,kirby")
     g.add_argument("--victim", metavar="NAMES", help="characters it lands on")
     g.add_argument("--stage", metavar="NAMES", help="stages, e.g. bf,dl,fd,ps,fod,ys")
     g.add_argument("--kills-only", action="store_true", help="only combos that end in a KO")
-    g.add_argument("--min-moves", type=count, metavar="N", help="at least N moves landed (finder default: 5)")
-    g.add_argument("--max-repeat", type=count, metavar="N", help="skip combos repeating one move more than N times in a row (finder default: 8)")
+    g.add_argument("--min-moves", type=count, metavar="N", help="at least N moves landed (default: 5)")
+    g.add_argument("--max-repeat", type=count, metavar="N",
+                   help="skip combos repeating one move more than N times in a row (default: 8; 0 allows them)")
     g.add_argument("--min-damage", type=count, metavar="N", help="at least N percent")
     g.add_argument("--min-seconds", type=count, metavar="N", help="combo at least N seconds long")
     g.add_argument("--max-seconds", type=count, metavar="N", help="combo at most N seconds long")
-    g.add_argument("--pad-before", type=count, metavar="N", help="frames of lead-in before the combo (finder default: 90)")
-    g.add_argument("--pad-after", type=count, metavar="N", help="frames after it (finder default: 60)")
+    g.add_argument("--pad-before", type=count, metavar="N", help="frames of lead-in before the combo (default: 90)")
+    g.add_argument("--pad-after", type=count, metavar="N", help="frames after it (default: 60)")
     g.add_argument("--seed", type=int, help="make the random pick repeatable")
 
-    r = p.add_argument_group("how to render")
-    r.add_argument("--hide-stage", "--characters-only", dest="characters_only", action="store_true",
-                   help="don't draw the stage at all; works on every stage")
-    r.add_argument("--hud", action=argparse.BooleanOptionalAction, default=None,
-                   help="draw percents, stocks and the timer (default: on, off with --hide-stage)")
-    r.add_argument("--hide-items", action="store_true", help="with --hide-stage: also hide items and projectiles")
-    r.add_argument("--hide-effects", action="store_true", help="with --hide-stage: also hide hit sparks, dust and so on")
-    r.add_argument("--static-camera", action="store_true", help="keep the camera still")
-    r.add_argument("--scale", type=int, metavar="N", help="internal resolution multiplier (1 = 640x528)")
-    r.add_argument("--format", metavar="FORMAT", help="output format (default: mov, ProRes 4444 with alpha)")
-    r.add_argument("--animelee", action="store_true",
-                   help="render with the Animelee cel-shaded skins (--scale 2 gives cleaner outlines)")
-    r.add_argument("--iso", metavar="PATH", help="render with this Melee ISO instead of the Slippi Launcher's")
-
-    o = p.add_argument_group("other")
-    o.add_argument("--out-dir", metavar="DIR", default=str(HERE / "clips"), help="default: clips/ next to this script")
+    o = p.add_argument_group("this script")
+    o.add_argument("--hide-stage", action="store_true", help="the same as slp2video's --characters-only")
+    o.add_argument("--out-dir", metavar="DIR", default=str(HERE / "clips"),
+                   help="where each clip's folder goes (default: clips/ next to this script)")
     o.add_argument("--data", metavar="DIR", default=str(HERE / "data"), help="the replays (default: data/)")
-    o.add_argument("--slp2alpha", metavar="DIR", help="AlphaSolveVideo's tools/slp2alpha")
+    o.add_argument("--alphasolve", metavar="DIR", help="the AlphaSolveVideo repo")
     o.add_argument("--rescan", action="store_true", help="scan the replays again instead of using cache/")
-    o.add_argument("--dry-run", action="store_true", help="pick a clip and show the render command, but don't render")
+    o.add_argument("--dry-run", action="store_true", help="pick a combo and show the command, but don't render")
     return p
 
 
@@ -111,6 +109,7 @@ def finder_args(args):
     return out + (["--kills-only"] if args.kills_only else [])
 
 
+# ---------------------------------------------------------------- the combos
 def data_fingerprint(root: Path):
     """How many replays there are, their total size and the newest modification time."""
     files = size = newest = 0
@@ -138,43 +137,24 @@ def cache_path(data: Path, extra):
     return CACHE / f"combos-{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
 
 
-def scan(data: Path, extra, target: Path):
+def find_combos(data: Path, extra, rescan: bool):
+    cached = cache_path(data, extra)
+    if cached.exists() and not rescan:
+        age = time.strftime("%Y-%m-%d %H:%M", time.localtime(cached.stat().st_mtime))
+        print(f"Using the scan from {age} (--rescan to redo it).", file=sys.stderr)
+        return json.loads(cached.read_text())
     node = shutil.which("node")
     if not node:
         raise Fail("node isn't installed (needed to read the replays)")
     CACHE.mkdir(exist_ok=True)
-    partial = target.with_suffix(".tmp")
+    partial = cached.with_suffix(".tmp")
     print("Scanning the replays for matching combos; the result is kept in cache/.", file=sys.stderr)
     done = subprocess.run([node, str(FINDER), str(data), *extra, "--top", "0", "-o", str(partial)],
                           cwd=HERE, stdout=subprocess.DEVNULL)
     if done.returncode:
         raise Fail(f"find_highlights.mjs failed (exit code {done.returncode})")
-    os.replace(partial, target)
-
-
-def find_iso(args, locate):
-    if args.animelee and args.iso:
-        raise Fail("--animelee uses its own ISO, so --iso would be ignored; use one of them")
-    if args.iso:
-        path = Path(args.iso).expanduser()
-        if not path.is_file():
-            raise Fail(f"--iso: {path} does not exist")
-        args.iso = str(path.resolve())  # slp2alpha runs from another folder
-    elif args.animelee:
-        try:
-            locate.find_animelee_iso()
-        except locate.NotFound as error:
-            raise Fail(str(error)) from None
-        except AttributeError:
-            raise Fail("this slp2alpha has no --animelee") from None
-
-
-def load_slp2alpha(folder: Path):
-    if not (folder / "slp2alpha" / "stages.py").is_file():
-        raise Fail(f"slp2alpha isn't in {folder}: pass --slp2alpha DIR or set SLP2ALPHA_DIR")
-    sys.path.insert(0, str(folder))
-    from slp2alpha import config, locate, solve, stages
-    return config, locate, solve, stages
+    os.replace(partial, cached)
+    return json.loads(cached.read_text())
 
 
 def describe(clip):
@@ -183,21 +163,131 @@ def describe(clip):
             f"{clip['seconds']:g} s, {clip['stage']}")
 
 
-def render_command(args, clip, folder: Path):
-    cmd = [sys.executable, "-m", "slp2alpha", "render", clip["file"],
-           "--start-frame", str(clip["clipStart"]), "--end-frame", str(clip["clipEnd"]), "--out-dir", str(folder)]
-    if args.characters_only:
-        cmd.append("--characters-only")
-    if args.hud is not None:
-        cmd.append("--hud" if args.hud else "--no-hud")
-    for on, flag in ((args.hide_items, "--hide-items"), (args.hide_effects, "--hide-effects"),
-                     (args.static_camera, "--static-camera"), (args.animelee, "--animelee")):
-        if on:
-            cmd.append(flag)
-    for value, flag in ((args.scale, "--scale"), (args.format, "--format"), (args.iso, "--iso")):
-        if value is not None:
-            cmd += [flag, str(value)]
-    return cmd + args.render_extra
+# ---------------------------------------------------------------- slp2video
+def load_slp2video(root: Path):
+    folder = root / "tools" / "slp2video"
+    if not (folder / "slp2video.py").is_file():
+        raise Fail(f"no tools/slp2video/slp2video.py in {root}: pass --alphasolve DIR or set ALPHASOLVE_DIR")
+    sys.path.insert(0, str(folder))
+    import slp2video
+    return slp2video
+
+
+def absolute_child_paths(argv):
+    out = list(argv)
+    for i, token in enumerate(out):
+        for flag in CHILD_PATH_FLAGS:
+            value = out[i + 1] if token == flag and i + 1 < len(out) else None
+            if token.startswith(flag + "="):
+                value = token[len(flag) + 1:]
+            if value is None or not Path(value).expanduser().exists():
+                continue
+            resolved = str(Path(value).expanduser().resolve())
+            if token == flag:
+                out[i + 1] = resolved
+            else:
+                out[i] = f"{flag}={resolved}"
+    return out
+
+
+class Video:
+    """slp2video's view of the options: checked once, before anything is scanned."""
+
+    def __init__(self, sv, argv, passthrough):
+        self.sv, self.argv, self.passthrough = sv, argv, passthrough
+        try:
+            self.args, _ = sv.parse(["replay.slp", *argv])
+        except SystemExit as stop:
+            if stop.code:
+                raise Fail("slp2video can't take those options (make_clip.py passes on every option it doesn't "
+                           "know itself; see --help)") from None
+            raise
+        if self.args.start_frame is not None or self.args.end_frame is not None:
+            raise Fail("--start-frame and --end-frame come from the combo; leave them out")
+        self.reference = self.plan(YOSHIS_STORY if self.args.shy_guy_sprite else BATTLEFIELD)
+        if isinstance(self.reference, Exception):
+            raise Fail(str(self.reference))
+        self._fits = {}
+
+    def plan(self, stage_id):
+        try:
+            return self.sv.make_plan(self.args, stage_id)
+        except self.sv.UsageError as error:
+            return error
+
+    def fits(self, stage_id) -> bool:
+        """Whether slp2video renders a combo on this stage the way it was asked to (stage drawn, sprite...)."""
+        if stage_id not in self._fits:
+            plan = self.plan(stage_id) if stage_id is not None else None
+            self._fits[stage_id] = (plan is not None and not isinstance(plan, Exception)
+                                    and plan.mode == self.reference.mode
+                                    and (plan.sprite is None) == (self.reference.sprite is None))
+        return self._fits[stage_id]
+
+    def check_tools(self):
+        """What slp2video would only find missing after the render (Blender, the model, the CRT), and the rest."""
+        locate, args = self.sv.locate, self.args
+        try:
+            locate.find_dolphin(args.dolphin)
+            locate.find_ffmpeg(args.ffmpeg)
+            if args.animelee:
+                locate.find_animelee_iso()
+            else:
+                locate.check_iso(locate.find_iso(args.iso))
+            self.sv.preflight(args, self.reference)
+        except (self.sv.UsageError, locate.NotFound, RuntimeError, KeyError, ValueError) as error:
+            raise Fail(str(error)) from None
+
+    def what(self) -> str:
+        r = self.reference
+        drawn = {"stage": "the stage without its background", "characters": "the fighters",
+                 "game": "the whole game, background and all"}[r.mode]
+        if r.model:
+            drawn += ", on " + ("the logo stage" if r.model == "logo" else Path(r.model).name)
+        extras = [label for on, label in ((self.args.animelee, "Animelee"), (r.static_camera, "static camera"),
+                                          (r.crt, "CRT")) if on]
+        look = "transparent" if r.transparent else f"on #{r.background}" if r.background else "opaque"
+        return f"{drawn} ({', '.join(extras + [look, r.fmt])})"
+
+    def why_none(self, stage_ids) -> str:
+        r = self.reference
+        if r.sprite:
+            return "none are on Yoshi's Story, the only stage with Shy Guys"
+        if r.mode == "stage":
+            return ("none are on Battlefield or Dream Land, the stages whose background can be removed with the "
+                    "stage drawn; add --characters-only, or --keep-background")
+        if r.model:
+            return "none are on the six legal stages, the only ones a model can be fitted to"
+        return "none are on a stage slp2video can render this way"
+
+    def command(self, clip, folder: Path):
+        cmd = [sys.executable, str(Path(self.sv.__file__).resolve()), clip["file"],
+               "--start-frame", str(clip["clipStart"]), "--end-frame", str(clip["clipEnd"])]
+        if not self.args.output:
+            cmd += ["--out-dir", str(folder)]
+        cmd += self.argv
+        return cmd + (["--", *self.passthrough] if self.passthrough else [])
+
+
+def run_slp2video(cmd):
+    """Run slp2video, showing all it prints, and return the files it says it wrote."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                            env={**os.environ, "PYTHONUNBUFFERED": "1"})
+    lines = []
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line.rstrip("\n"))
+    code = proc.wait()
+    done = max((i for i, line in enumerate(lines) if line.startswith("done in ")), default=None)
+    outputs = []
+    for line in lines[done + 1:] if done is not None else []:
+        if not line.startswith("  "):
+            break
+        path = Path(re.split(r"  \(", line.strip(), maxsplit=1)[0])
+        if path.is_file():
+            outputs.append(path.resolve())
+    return code, outputs
 
 
 def new_folder(parent: Path, clip) -> Path:
@@ -205,81 +295,78 @@ def new_folder(parent: Path, clip) -> Path:
     folder, n = parent / base, 2
     while folder.exists():
         folder, n = parent / f"{base} ({n})", n + 1
-    folder.mkdir(parents=True)
     return folder
 
 
-def run(args):
-    if (args.hide_items or args.hide_effects) and not args.characters_only:
-        raise Fail("--hide-items and --hide-effects need --hide-stage (with the stage drawn, items and effects stay)")
-    slp2alpha = Path(args.slp2alpha or os.environ.get("SLP2ALPHA_DIR") or DEFAULT_SLP2ALPHA).expanduser().resolve()
-    config, locate, solve, stages = load_slp2alpha(slp2alpha)
-    find_iso(args, locate)
-    if args.scale is not None and args.scale not in config.EFB_SCALE_FOR:
-        raise Fail(f"--scale must be one of {', '.join(map(str, sorted(config.EFB_SCALE_FOR)))}")
-    if args.format is not None and args.format not in solve.FORMATS:
-        raise Fail(f"--format must be one of {', '.join(sorted(solve.FORMATS))}")
+# ---------------------------------------------------------------- the command
+def run(args, forwarded, passthrough):
+    root = Path(args.alphasolve or os.environ.get("ALPHASOLVE_DIR") or DEFAULT_ALPHASOLVE).expanduser().resolve()
+    video_argv = absolute_child_paths((["--characters-only"] if args.hide_stage else []) + forwarded)
+    video = Video(load_slp2video(root), video_argv, passthrough)
+    video.check_tools()
     data = Path(args.data).expanduser().resolve()
     if not data.is_dir():
         raise Fail(f"{data} is not a folder of replays")
 
-    extra = finder_args(args)
-    cached = cache_path(data, extra)
-    if args.rescan or not cached.exists():
-        scan(data, extra, cached)
-    else:
-        age = time.strftime("%Y-%m-%d %H:%M", time.localtime(cached.stat().st_mtime))
-        print(f"Using the scan from {age} (--rescan to redo it).", file=sys.stderr)
-    clips = json.loads(cached.read_text())
-    found = len(clips)
-    if not args.characters_only:
-        clips = [c for c in clips if stages.is_supported(c["stageId"])]
-    if not clips:
-        if found:
-            raise Fail(f"{found} combos fit, but none are on a stage that can be rendered with the stage drawn "
-                       f"({', '.join(stages.supported_stage_names())}); add --hide-stage")
+    combos = find_combos(data, finder_args(args), args.rescan)
+    fitting = [c for c in combos if video.fits(c.get("stageId"))]
+    if not fitting:
+        if combos:
+            raise Fail(f"{len(combos)} combos fit the requirements, but {video.why_none({c.get('stageId') for c in combos})}")
         raise Fail("no combos fit those requirements; loosen them (a lower --min-moves or --min-damage, say)")
 
-    clip = random.Random(args.seed).choice(clips)
-    note = "" if len(clips) == found else f" ({found} before leaving out stages that can't be rendered with the stage drawn)"
-    print(f"{len(clips)} combos fit{note}. Picked: {describe(clip)}", file=sys.stderr)
-    print(f"  {Path(clip['file']).name}, combo frames {clip['startFrame']} to {clip['endFrame']}, "
-          f"rendering {clip['clipStart']} to {clip['clipEnd']}", file=sys.stderr)
+    clip = random.Random(args.seed).choice(fitting)
+    left_out = len(combos) - len(fitting)
+    note = f" ({left_out} more are on stages that can't be rendered this way)" if left_out else ""
+    print(f"{len(fitting)} combos fit{note}. Picked: {describe(clip)}", file=sys.stderr)
+    print(f"  {Path(clip['file']).name}: combo frames {clip['startFrame']} to {clip['endFrame']}, "
+          f"clip {clip['clipStart']} to {clip['clipEnd']}", file=sys.stderr)
+    print(f"  as {video.what()}", file=sys.stderr)
 
-    out_parent = Path(args.out_dir).expanduser().resolve()
+    folder = new_folder(Path(args.out_dir).expanduser().resolve(), clip)
+    cmd = video.command(clip, folder)
     if args.dry_run:
-        print("Would run, in " + str(slp2alpha) + ":\n  " + shlex.join(render_command(args, clip, out_parent / "<new folder>")))
+        plan = video.plan(clip["stageId"])
+        for note in plan.notes:
+            print(f"  note: {note}", file=sys.stderr)
+        print("Would run:\n  " + shlex.join(cmd))
         return 0
-    folder = new_folder(out_parent, clip)
-    cmd = render_command(args, clip, folder)
-    done = subprocess.run(cmd, cwd=slp2alpha, env={**os.environ, "PYTHONUNBUFFERED": "1"})
-    videos = sorted(folder.glob("fullTransparent*")) + sorted(folder.glob("alphaMap*"))
-    if done.returncode or not videos:
-        if not any(folder.iterdir()):
+
+    if not video.args.output:
+        folder.mkdir(parents=True)
+    started = time.monotonic()
+    code, outputs = run_slp2video(cmd)
+    if not video.args.output and not outputs:
+        outputs = sorted(p for p in folder.iterdir() if p.is_file())
+    if code or not outputs:
+        if folder.exists() and not any(folder.iterdir()):
             folder.rmdir()
-        raise Fail(f"the render failed (exit code {done.returncode})")
-    (folder / "clip.json").write_text(json.dumps({"clip": clip, "command": cmd, "combosThatFit": len(clips),
-                                                  "seed": args.seed}, indent=2) + "\n")
-    print(f"\nDone: {folder}", file=sys.stderr)
-    for video in videos:
-        print(f"  {video.name}", file=sys.stderr)
+        raise Fail(f"slp2video failed (exit code {code})")
+
+    record = folder / "clip.json" if not video.args.output else outputs[0].with_name(f"{outputs[0].stem} clip.json")
+    record.write_text(json.dumps({"clip": clip, "outputs": [str(p) for p in outputs], "command": cmd,
+                                  "combosThatFit": len(fitting), "seed": args.seed}, indent=2) + "\n")
+    print(f"\nFinished in {time.monotonic() - started:.0f} s: {describe(clip)}", file=sys.stderr)
+    for path in outputs:
+        print(f"  {path}", file=sys.stderr)
+    print(f"  {record}", file=sys.stderr)
     return 0
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    extra = []
+    passthrough = []
     if "--" in argv:
         split = argv.index("--")
-        argv, extra = argv[:split], argv[split + 1:]
-    args = build_parser().parse_args(argv)
-    args.render_extra = extra
+        argv, passthrough = argv[:split], argv[split + 1:]
+    args, forwarded = build_parser().parse_known_args(argv)
     try:
-        return run(args)
+        return run(args, forwarded, passthrough)
     except Fail as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        print("\nstopped", file=sys.stderr)
         return 130
 
 

@@ -57,26 +57,28 @@ Each entry in the JSON file looks like this:
 - `moves` counts moves landed, where a move that hits several times counts once. `hits` counts every hit.
 - `damage` is the percent dealt. `attacker` and `victim` carry the player's name and connect code when the replay has them.
 
-## Render a random clip
+## Make a finished clip
 
-`make_clip.py` does the whole job: you say what kind of combo and what kind of render, it picks a random combo that fits and renders it to a transparent video.
+`make_clip.py` does the whole job in one command. You say what kind of combo you want and how it should look; it picks one matching combo at random, takes its frames from the combo finder, and hands them to AlphaSolveVideo's [`slp2video`](../AlphaSolveVideo/docs/slp2video.md), which runs every step (the render, a 3D model in place of the stage, the composite, the CRT) and writes one finished video.
 
 ```sh
-./make_clip.py --attacker puff,kirby,pichu,pikachu,yoshi --kills-only --min-moves 6 --stage bf,dl
-./make_clip.py --attacker kirby --hide-stage --static-camera --animelee
-./make_clip.py --attacker puff --hide-stage --hide-effects --scale 2 --format mkv --seed 7
-./make_clip.py --attacker pikachu --dry-run              # say which clip it would render, and how
-./make_clip.py --attacker kirby --hide-stage -- --boot-timeout 300      # after "--": straight to slp2alpha render
+./make_clip.py --attacker puff,kirby,pichu,pikachu,yoshi --kills-only                      # a KO combo, stage drawn, transparent
+./make_clip.py --attacker kirby --kills-only --characters-only --animelee --static-camera  # Animelee fighters only
+./make_clip.py --attacker puff --kills-only --model logo --crt --format mp4                # on the logo stage, on a CRT
+./make_clip.py --stage ps --min-damage 60 --keep-background -o "big combo.mov"             # the game as it looks
+./make_clip.py --attacker pikachu --kills-only --dry-run       # say which combo and the command, but don't render
 ```
 
-It needs `npm install` (slippi-js, for the combos) and the AlphaSolveVideo repo next to this one (or `--slp2alpha DIR` / `$SLP2ALPHA_DIR`). It needs Python 3.9 or newer and nothing else.
+It needs `npm install` here (slippi-js, for the combos), Python 3.9 or newer, and the AlphaSolveVideo repo next to this one (or `--alphasolve DIR` / `$ALPHASOLVE_DIR`) with what `slp2video` needs: the headless Dolphin build and a Melee ISO; Blender for `--model` and `--crt`; the Animelee ISO for `--animelee`.
 
-- **Which combo.** `--attacker`, `--victim`, `--stage`, `--kills-only`, `--min-moves`, `--max-repeat`, `--min-damage`, `--min-seconds`, `--max-seconds`, `--pad-before` and `--pad-after` mean what they do for `find_highlights.mjs`. The first time you use a set of them, the replays are scanned (15 seconds to 3 minutes). The matching combos are kept in `cache/`, so asking again with the same requirements picks instantly. A new download or a change to the finder triggers a new scan, and `--rescan` forces one. `--seed N` makes the pick repeatable.
-- **How to render.** `--hide-stage` (also `--characters-only`) draws no stage at all. `--hud`/`--no-hud`, `--hide-items`, `--hide-effects`, `--static-camera`, `--scale` and `--format` are slp2alpha's. `--animelee` renders with the Animelee cel-shaded skins; it needs the ISO that AlphaSolveVideo's `tools/animelee/build-iso.sh` builds, and looks better with `--scale 2`. `--iso` picks any other Melee ISO.
-- **The stage.** With the stage drawn, only Battlefield and Dream Land can have their background removed, so only combos there are considered (and with `--animelee`, only Dream Land has been checked). With `--hide-stage` every stage works.
-- **Where it ends up.** `clips/<replay> frames A to B/` holds the two videos (`fullTransparent` and `alphaMap`) and a `clip.json` with the combo that was picked and the exact command that rendered it. `--out-dir` changes `clips/`.
+- **Which combo.** `--kills-only` keeps only combos that end in a KO. `--attacker`, `--victim`, `--stage`, `--min-moves`, `--max-repeat`, `--min-damage`, `--min-seconds`, `--max-seconds`, `--pad-before` and `--pad-after` mean what they do for `find_highlights.mjs`. `--seed N` makes the random pick repeatable.
+- **How it looks.** Every other option goes to `slp2video` unchanged: `--characters-only` (or `--hide-stage`), `--keep-background`, `--model FILE` or `--model logo`, `--animelee`, `--static-camera`, `--crt` and its `--crt-*` options, `--bg-color`, `--format mov|mp4`, `--scale`, `--hud`/`--no-hud`, `--shy-guy-sprite`, `-o FILE` and the rest (`python3 ../AlphaSolveVideo/tools/slp2video/slp2video.py --help`). Options after a lone `--` go on to `slp2alpha render`.
+- **Only combos it can render that way.** With the stage drawn (the default), only Battlefield and Dream Land, the stages whose background can be removed; with `--shy-guy-sprite`, Yoshi's Story; with `--model`, the six legal stages; with `--characters-only` or `--keep-background`, any stage. Of the 508 KO combos by the five characters here, 171 are on Battlefield or Dream Land.
+- **Checked first.** The options are checked with `slp2video`'s own rules, and Blender, the model, the CRT renderer and the ISOs are looked for, before anything is scanned or rendered.
+- **The scan.** The first time a set of requirements is used, the replays are scanned (15 seconds to 3 minutes). The matching combos are kept in `cache/`, so asking again picks instantly. A new download or a change to the finder triggers a new scan, and `--rescan` forces one. `cache/` can be deleted at any time.
+- **Where it ends up.** `clips/<replay> frames A to B/` holds the finished video and `clip.json`: the combo that was picked, the output files and the exact `slp2video` command. With `-o FILE` the video goes there, and `FILE clip.json` beside it. `--out-dir` changes `clips/`.
 
-The clip is the combo with 90 frames before and 60 after (`--pad-before`, `--pad-after`), and rendering it takes about twice as long as it plays. `cache/` can be deleted at any time.
+The clip is the combo with 90 frames before and 60 after. On an M1, a 6-second clip took 16 s with the stage drawn, 39 s as Animelee at 2x, and 92 s on the moving-camera logo stage with the CRT (Blender 32 s, CRT 44 s).
 
 ## Render a combo by hand
 
