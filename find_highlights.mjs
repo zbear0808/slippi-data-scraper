@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { Frames, SlippiGame, characters, moves, stages } from "@slippi/slippi-js";
+import { findTech, killedBy } from "./tech.mjs";
 
 const SCRIPT = fileURLToPath(import.meta.url);
 
@@ -26,10 +27,16 @@ What kind (--type, one or more, comma separated; default combo)
                      ends before they stand on the stage again
   early-kill         a KO at a low percent (--kill-percent, default 60)
   comeback           the game-winning KO, by a player who was 2 or more stocks behind earlier in the game
+  rare-kill          a KO with a move that character seldom kills with (--max-share), from 2 s before the last
+                     hit to the KO
+  moonwalk           sliding backward through a dash while still facing forward, 6 units or more
+  edge-cancel        an aerial's landing lag cut short by sliding off an edge, straight into a hit
+  wave-chain         3 or more wavedashes or wavelands in a row (each one starting within 40 frames of the last)
   all                every kind
-The kinds other than combo are punishes (slippi-js's conversions): they go on while the opponent is
-recovering or out of stun for up to 45 frames, so they include the hits that finish an edgeguard. A moment
-that is a combo and also another kind is listed once, over the punish's frames, with every kind it is.
+zero-to-death, edgeguard, early-kill and comeback are punishes (slippi-js's conversions): they go on while the
+opponent is recovering or out of stun for up to 45 frames, so they include the hits that finish an edgeguard. A
+moment that is a combo and also one of these is listed once, over the punish's frames, with every kind it is.
+rare-kill, moonwalk, edge-cancel and wave-chain are listed on their own, over their own (short) frames.
 
 Which ones
   --min-moves N      at least N moves landed; a move that hits several times, like Fox's drill, counts once
@@ -37,20 +44,26 @@ Which ones
   --max-repeat N     skip combos that land the same move more than N times in a row, which are wobbling, jab locks
                      and other infinites; 0 allows them (default 8)
   --min-damage N     at least N percent dealt (default 0)
+                     (these three don't apply to moonwalk, edge-cancel and wave-chain)
   --min-seconds N    at least N seconds long (default: any length)
   --max-seconds N    at most N seconds long (default: any length)
   --kills-only       only combos that end in a KO (the other kinds always do)
   --kill-percent N   early-kill: the opponent's percent at the KO is at most N (default 60)
+  --max-share PCT    rare-kill: the move is at most PCT percent of that character's KOs in the games scanned
+                     (default 1); characters with fewer than 50 KOs there are left out
+  --then-hit         moonwalk and wave-chain: only ones straight into a hit (within 30 frames, before being hit)
   --attacker NAMES   only combos by these characters, e.g. puff,kirby
   --victim NAMES     only combos on these characters
   --stage NAMES      only on these stages, e.g. battlefield,dl (also bf, fd, fod, ps, ys, or a full stage name)
 
 Output
   -o, --out FILE     where to write the list (default highlights.json)
-  --sort KEY         damage (default), moves, hits, seconds, or kill-percent (lowest first)
+  --sort KEY         damage, moves, hits, seconds, kill-percent (lowest first), or score (how unusual: rarest
+                     kill, longest moonwalk or chain, quickest edge cancel); default damage, or score when
+                     every kind asked for is rare-kill, moonwalk, edge-cancel or wave-chain
   --top N            keep the best N; 0 keeps all (default 100)
-  --pad-before N     frames before the combo that clipStart starts at (default 90)
-  --pad-after N      frames after the combo that clipEnd stops at (default 60)
+  --pad-before N     frames before the highlight that clipStart starts at (default 90; 30 for the four kinds above)
+  --pad-after N      frames after it that clipEnd stops at (default 60; 30 for the four kinds above)
 
 Other
   --jobs N           worker threads (default: number of cores - 1)
@@ -64,9 +77,17 @@ const SORTS = {
   hits: (a, b) => b.hits - a.hits || b.damage - a.damage,
   seconds: (a, b) => b.seconds - a.seconds || b.damage - a.damage,
   "kill-percent": (a, b) => (a.killPercent ?? Infinity) - (b.killPercent ?? Infinity) || b.damage - a.damage,
+  score: (a, b) => (b.percentile ?? -Infinity) - (a.percentile ?? -Infinity) || (b.score ?? 0) - (a.score ?? 0),
 };
 
-const TYPES = ["combo", "zero-to-death", "edgeguard", "early-kill", "comeback"];
+const TYPES = ["combo", "zero-to-death", "edgeguard", "early-kill", "comeback", "rare-kill", "moonwalk", "edge-cancel", "wave-chain"];
+// kinds that are a moment of their own, not a combo or punish: listed apart, short clips, sorted by score
+const SHORT_KINDS = ["rare-kill", "moonwalk", "edge-cancel", "wave-chain"];
+const TECH_KINDS = ["moonwalk", "edge-cancel", "wave-chain"];
+// what slippi-js counts as a move but isn't one to show off a KO with
+const NOT_KILL_MOVES = new Set(["edge", "edge-slow", "getup", "getup-slow", "misc", "unknown"]);
+const RARE_KILL_LEAD = 120;
+const RARE_KILL_MIN_KOS = 50;
 
 // The ledges of the legal stages, (x, y) of the right one (the left is at -x), as tools/logo-stage/stagedata.py
 // in AlphaSolveVideo reads them from the stage files on a Melee 1.02 ISO.
@@ -167,6 +188,8 @@ function analyze(file, options) {
     return false;
   };
   const winner = gameWinner(settings, stats);
+  const pads = (types) => (types.every((t) => SHORT_KINDS.includes(t))
+    ? [options.padBefore ?? 30, options.padAfter ?? 30] : [options.padBefore ?? 90, options.padAfter ?? 60]);
   const entry = (punish, types, extra) => {
     // slippi-js's playerIndex is the player being hit
     const attacker = playerAt(punish.lastHitBy);
@@ -174,14 +197,15 @@ function analyze(file, options) {
     if (!attacker || !victim) return null;
     const endFrame = punish.endFrame ?? stats.lastFrame;
     const endPercent = punish.endPercent ?? punish.currentPercent;
+    const [padBefore, padAfter] = pads(types);
     return {
       file: path.resolve(file),
       type: types[0],
       types,
       startFrame: punish.startFrame,
       endFrame,
-      clipStart: Math.max(punish.startFrame - options.padBefore, Frames.FIRST + 1),
-      clipEnd: Math.min(endFrame + options.padAfter, stats.lastFrame),
+      clipStart: Math.max(punish.startFrame - padBefore, Frames.FIRST + 1),
+      clipEnd: Math.min(endFrame + padAfter, stats.lastFrame),
       lastFrame: stats.lastFrame,
       seconds: round((endFrame - punish.startFrame) / 60),
       damage: round(endPercent - punish.startPercent),
@@ -246,8 +270,131 @@ function analyze(file, options) {
     listed.push(h);
   }
   for (const c of combos) if (!merged.has(c)) listed.push(c.h);
-  const highlights = listed.map(({ attackerId, victimId, ...out }) => out);
-  return { combos: stats.combos.length, kos: stats.conversions.filter((c) => c.didKill).length, highlights };
+
+  // Every KO whose last hit really took the stock: the victim had no say from that hit to losing it. All of them
+  // are counted, to tell how rare each move is; the ones that pass the filters may be rare-kill highlights,
+  // which main() decides once it has the counts from every game.
+  const kills = [];
+  if (options.types.includes("rare-kill")) {
+    for (const punish of stats.conversions) {
+      const last = punish.moves.at(-1);
+      if (!punish.didKill || !last) continue;
+      const move = moves.getMoveShortName(last.moveId);
+      const ko = killedBy(frames, punish.playerIndex, last.frame, punish.endFrame ?? stats.lastFrame);
+      const attacker = playerAt(punish.lastHitBy);
+      if (!ko.clean || !attacker || NOT_KILL_MOVES.has(move)) continue;
+      kills.push([attacker.characterId, move]);
+      const h = entry(punish, ["rare-kill"], { killMove: move, killMoveId: last.moveId, lastHitFrame: last.frame });
+      if (!h) continue;
+      const [padBefore, padAfter] = pads(["rare-kill"]);
+      h.startFrame = Math.max(punish.startFrame, last.frame - RARE_KILL_LEAD);
+      h.endFrame = ko.deathFrame;
+      h.clipStart = Math.max(h.startFrame - padBefore, Frames.FIRST + 1);
+      h.clipEnd = Math.min(h.endFrame + padAfter, stats.lastFrame);
+      h.seconds = round((h.endFrame - h.startFrame) / 60);
+      if (passes(h, false)) listed.push(h);
+    }
+  }
+
+  const tech = new Set(options.types.filter((t) => TECH_KINDS.includes(t)));
+  if (tech.size) {
+    for (const player of settings.players) {
+      const opponent = settings.players.find((p) => p !== player);
+      if (options.attackers && !options.attackers.includes(player.characterId)) continue;
+      if (options.victims && !options.victims.includes(opponent.characterId)) continue;
+      for (const t of findTech(frames, player.playerIndex, opponent.playerIndex, tech)) {
+        if (options.thenHit && t.kind !== "edge-cancel" && !t.hitFrame) continue;
+        const seconds = round((t.endFrame - t.startFrame) / 60);
+        if (seconds < options.minSeconds || seconds > options.maxSeconds) continue;
+        const [padBefore, padAfter] = pads([t.kind]);
+        const { kind, startFrame, endFrame, detail, ...details } = t;
+        listed.push({
+          file: path.resolve(file),
+          type: kind,
+          types: [kind],
+          startFrame,
+          endFrame,
+          clipStart: Math.max(startFrame - padBefore, Frames.FIRST + 1),
+          clipEnd: Math.min(endFrame + padAfter, stats.lastFrame),
+          lastFrame: stats.lastFrame,
+          seconds,
+          damage: 0,
+          moves: 0,
+          didKill: false,
+          score: techScore(t),
+          detail,
+          ...roundAll(details),
+          attacker: describe(player, metadata),
+          victim: describe(opponent, metadata),
+          stage: settings.stageId == null ? "Unknown" : stages.getStageName(settings.stageId),
+          stageId: settings.stageId ?? null,
+          attackerId: player.characterId,
+        });
+      }
+    }
+  }
+
+  const highlights = listed.map(({ victimId, ...out }) => out);
+  return { combos: stats.combos.length, kos: stats.conversions.filter((c) => c.didKill).length, highlights, kills };
+}
+
+// how unusual a piece of movement tech is, for --sort score: the longer the moonwalk or chain, and the more
+// landing lag an edge cancel saved, the higher
+function techScore(t) {
+  if (t.kind === "moonwalk") return round(t.slide + (t.hitFrame ? 5 : 0));
+  if (t.kind === "edge-cancel") return t.lCancelledLag - t.landingFrames;
+  return round(t.chain * 10 + t.slide / 5 + (t.hitFrame ? 10 : 0));
+}
+
+// Each scored highlight's place among those of its own kind (100: the best of them), so that a list of several
+// kinds sorted by score takes the best of each in turn rather than all of whichever kind scores in bigger numbers.
+function withPercentiles(list) {
+  const byKind = new Map();
+  for (const h of list) if (h.score != null) byKind.set(h.type, [...(byKind.get(h.type) ?? []), h.score]);
+  for (const scores of byKind.values()) scores.sort((a, b) => a - b);
+  return list.map((h) => {
+    const scores = byKind.get(h.type);
+    if (!scores) return h;
+    let below = 0;
+    let above = scores.length;
+    while (below < above) {
+      const mid = (below + above) >> 1;
+      if (scores[mid] <= h.score) below = mid + 1;
+      else above = mid;
+    }
+    return { ...h, percentile: round((100 * Math.max(0, below - 1)) / Math.max(1, scores.length - 1)) };
+  });
+}
+
+const roundAll = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === "number" ? round(v) : v]));
+
+// Keep the rare-kill highlights whose move is at most maxShare percent of that character's KOs (counted over
+// every game scanned), and score them by how rare it is.
+function rareKills(results, maxShare) {
+  const counts = new Map();
+  for (const r of results) {
+    for (const [character, move] of r.kills ?? []) {
+      const moves = counts.get(character) ?? new Map();
+      moves.set(move, (moves.get(move) ?? 0) + 1);
+      counts.set(character, moves);
+    }
+  }
+  const totals = new Map([...counts].map(([character, m]) => [character, [...m.values()].reduce((a, b) => a + b, 0)]));
+  return (h) => {
+    if (h.type !== "rare-kill") return h;
+    const total = totals.get(h.attackerId) ?? 0;
+    const times = counts.get(h.attackerId)?.get(h.killMove) ?? 0;
+    const share = total ? times / total : 1;
+    if (total < RARE_KILL_MIN_KOS || share * 100 > maxShare) return null;
+    const name = SHORT_NAMES.get(h.attacker.character) ?? h.attacker.character;
+    return {
+      ...h,
+      score: round(-Math.log(share)),
+      killMoveCount: times,
+      characterKOs: total,
+      detail: `KO with ${h.killMove} at ${Math.round(h.killPercent)}%: ${times} of ${name}'s ${total} KOs in the games scanned`,
+    };
+  };
 }
 
 function findReplays(target) {
@@ -357,11 +504,13 @@ function printTable(rows) {
     const kind = h.types.join(",");
     console.log(
       `${String(h.rank).padStart(4)} ${(kind.length > 19 ? `${kind.slice(0, 18)}…` : kind).padEnd(19)} ` +
-        `${`${h.damage}%`.padStart(6)} ${String(h.moves).padStart(5)} ${h.seconds.toFixed(1).padStart(5)} ` +
+        `${(h.detail && !h.moves ? "" : `${h.damage}%`).padStart(6)} ${(h.detail && !h.moves ? "" : String(h.moves)).padStart(5)} ` +
+        `${h.seconds.toFixed(1).padStart(5)} ` +
         `${(h.didKill ? `${Math.round(h.killPercent)}%` : "").padStart(6)}  ` +
         `${`${short(h.attacker)} -> ${short(h.victim)}`.padEnd(22)} ${`${h.startFrame}-${h.endFrame}`.padEnd(13)} ` +
         `${file.length > 40 ? `${file.slice(0, 39)}…` : file}`,
     );
+    if (h.detail) console.log(`${" ".repeat(10)}${h.detail}`);
   }
 }
 
@@ -378,11 +527,13 @@ function parseCommandLine() {
         "kills-only": { type: "boolean" },
         type: { type: "string", default: "combo" },
         "kill-percent": { type: "string" },
+        "max-share": { type: "string" },
+        "then-hit": { type: "boolean" },
         attacker: { type: "string" },
         victim: { type: "string" },
         stage: { type: "string" },
         out: { type: "string", short: "o", default: "highlights.json" },
-        sort: { type: "string", default: "damage" },
+        sort: { type: "string" },
         top: { type: "string" },
         "pad-before": { type: "string" },
         "pad-after": { type: "string" },
@@ -402,10 +553,15 @@ async function main() {
     console.log(USAGE);
     return 0;
   }
+  const types = highlightTypes(values.type);
+  values.sort ??= types.every((t) => SHORT_KINDS.includes(t)) ? "score" : "damage";
   if (!(values.sort in SORTS)) throw new UsageError(`--sort must be one of: ${Object.keys(SORTS).join(", ")}`);
+  const maxShare = values["max-share"] === undefined ? 1 : Number(values["max-share"]);
+  if (!(maxShare > 0 && maxShare <= 100)) throw new UsageError(`--max-share needs a percent above 0, got "${values["max-share"]}"`);
   const options = {
-    types: highlightTypes(values.type),
+    types,
     killPercent: whole("kill-percent", values["kill-percent"], 60),
+    thenHit: Boolean(values["then-hit"]),
     minMoves: values["min-moves"] === undefined ? undefined : whole("min-moves", values["min-moves"]),
     maxRepeat: whole("max-repeat", values["max-repeat"], 8) || Infinity,
     minDamage: whole("min-damage", values["min-damage"], 0),
@@ -415,8 +571,8 @@ async function main() {
     attackers: values.attacker && characterIds(values.attacker),
     victims: values.victim && characterIds(values.victim),
     stages: values.stage && stageIds(values.stage),
-    padBefore: whole("pad-before", values["pad-before"], 90),
-    padAfter: whole("pad-after", values["pad-after"], 60),
+    padBefore: whole("pad-before", values["pad-before"], undefined),
+    padAfter: whole("pad-after", values["pad-after"], undefined),
   };
   const top = whole("top", values.top, 100);
   const jobs = whole("jobs", values.jobs, Math.max(1, availableParallelism() - 1)) || 1;
@@ -442,7 +598,8 @@ async function main() {
   const failed = results.filter((r) => r.error);
   const skipped = {};
   for (const r of results) if (r.skipped) skipped[r.skipped] = (skipped[r.skipped] ?? 0) + 1;
-  const all = results.flatMap((r) => r.highlights ?? []).sort(
+  const rare = rareKills(results, maxShare);
+  const all = withPercentiles(results.flatMap((r) => r.highlights ?? []).map(rare).filter(Boolean).map(({ attackerId, ...h }) => h)).sort(
     (a, b) => SORTS[values.sort](a, b) || a.file.localeCompare(b.file) || a.startFrame - b.startFrame,
   );
   const kept = (top ? all.slice(0, top) : all).map((h, i) => ({ rank: i + 1, ...h }));

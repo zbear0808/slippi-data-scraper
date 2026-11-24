@@ -33,8 +33,21 @@ It uses `os.availableParallelism`, so it needs Node 18.14 or newer (tested on No
 | `edgeguard` | a KO punish that starts while the opponent is offstage (past the ledge, or more than 5 units below it), and ends before they stand on the stage again | 2,359 |
 | `early-kill` | a KO at a low percent: 60% or less, or `--kill-percent N` | 4,405 |
 | `comeback` | the KO that wins the game, by a player who was 2 or more stocks behind earlier in it | 239 |
+| `rare-kill` | a KO with a move that character seldom kills with: at most 1% of its KOs in the games scanned, or `--max-share PCT` | 697 |
+| `moonwalk` | sliding backward through a dash while still facing forward, 6 units or more, with the opponent over 15 units away | 1,294 |
+| `edge-cancel` | an aerial's landing lag cut short by sliding off an edge, sooner than an L-cancel would end it, straight into a hit | 898 |
+| `wave-chain` | 3 or more wavedashes or wavelands in a row, each one starting within 40 frames of the last | 3,024 |
 
 The kinds other than `combo` are punishes (slippi-js's conversions): unlike a combo, a punish goes on while the opponent recovers or is out of stun for up to 45 frames, so it includes the hits that finish an edgeguard or a stock. A moment that is a combo as well as another kind is listed once, over the punish's frames, with all its kinds in `types` (`["zero-to-death", "combo"]`). `--sort kill-percent` puts the lowest KOs first.
+
+The last four are moments of their own, listed on their own frames and not merged with combos, and the frame-by-frame detection is in `tech.mjs`:
+
+- **rare-kill** counts the last hit of every KO punish, but only where the victim stayed helpless (hitstun, tumble, thrown, dying) from that hit until the stock went: a KO where they got control back and then missed their recovery isn't that move's. Ledge and getup attacks don't count. A character needs 50 such KOs in the games scanned, and the share is counted over those games only, so with `--stage bf` it is how rare the move is on Battlefield. The clip runs from up to 2 s before the last hit to the KO. Puff's down-tilt, down-air and back throw (2 or 3 of her 8,765 KOs each), and Pikachu's back throw (1 of 2,419) are among them.
+- **moonwalk** is the dash moving forward and then backward with the character still facing forward (dash dance momentum goes the other way, backward first). With the opponent close, it could be the two pushing each other, so those are left out. Falcon's are the longest, about 30 units; Yoshi has the most of the five characters here, mostly about 17.
+- **edge-cancel** uses slippi-js's own test, and only keeps the ones the same player follows with a hit within 30 frames, before being hit themselves.
+- **wave-chain** uses slippi-js's test for a wavedash or a waveland, and leaves out ones that slide less than 5 units or off an edge into the air. The longest chains are often both players wavedashing back and forth in neutral; `--then-hit` keeps only the ones straight into a hit (also for moonwalk).
+- They have no `moves` or `damage` (0), so `--min-moves`, `--max-repeat` and `--min-damage` don't apply. Instead they have `score` (rarest kill, longest slide or chain, most landing lag saved), `percentile` (the score's place among that kind, 100 the best) and `detail`, which says what happened. With only these kinds asked for, `--sort` defaults to `score`, which ranks by percentile so a mix of kinds takes the best of each in turn. Their clips are padded by 30 frames on each side, not 90 and 60.
+- Checked by rendering: the longest Falcon moonwalk, a Yoshi moonwalk into a hit, a Puff edge cancel off a Battlefield platform into a hit on Ganondorf, a Pikachu one on Marth, a Puff down-tilt KO on Falco at the ledge and a Puff forward-tilt KO on Falco, all do what `detail` says. One edge cancel that wasn't (the opponent hit first) is what the "before being hit" rule is for.
 
 How they were checked: for 150 random entries of each kind, the replay's own frame data (not slippi-js) was read back: the victim loses a stock over the frames, is at 0% before a zero-to-death, at 60% or less at an early kill, past the ledge at the start of an edgeguard and never standing on the stage until the KO, and the comeback's winner really was 2 stocks behind. All 600 passed. The ledges are the ones AlphaSolveVideo's `tools/logo-stage/stagedata.py` reads from the stage files on the ISO.
 
@@ -95,12 +108,14 @@ Each entry in the JSON file looks like this:
 ./make_clip.py --stage ps --min-damage 60 --keep-background -o "big combo.mov"             # the game as it looks
 ./make_clip.py --type edgeguard --attacker puff,kirby --stage bf,dl                         # an edgeguard
 ./make_clip.py --type comeback,zero-to-death --characters-only --animelee                   # a comeback or a whole stock
+./make_clip.py --type moonwalk,edge-cancel --attacker yoshi,pikachu --then-hit --keep-background  # movement tech
+./make_clip.py --type rare-kill --attacker puff --max-share 0.3 --stage bf,dl               # a KO with a move Puff seldom kills with
 ./make_clip.py --attacker pikachu --kills-only --dry-run       # say which combo and the command, but don't render
 ```
 
 It needs `npm install` here (slippi-js, for the combos), Python 3.9 or newer, and the AlphaSolveVideo repo next to this one (or `--alphasolve DIR` / `$ALPHASOLVE_DIR`) with what `slp2video` needs: the headless Dolphin build and a Melee ISO; Blender for `--model` and `--crt`; the Animelee ISO for `--animelee`.
 
-- **Which highlight.** `--type` picks the kind (above; default `combo`), and `--kill-percent` the early-kill line. `--kills-only` keeps only combos that end in a KO. `--attacker`, `--victim`, `--stage`, `--min-moves`, `--max-repeat`, `--min-damage`, `--min-seconds`, `--max-seconds`, `--pad-before` and `--pad-after` mean what they do for `find_highlights.mjs`. `--seed N` makes the random pick repeatable.
+- **Which highlight.** `--type` picks the kind (above; default `combo`), `--kill-percent` the early-kill line, `--max-share` how rare a rare kill is, and `--then-hit` keeps only moonwalks and wave chains that go straight into a hit. `--kills-only` keeps only combos that end in a KO. `--attacker`, `--victim`, `--stage`, `--min-moves`, `--max-repeat`, `--min-damage`, `--min-seconds`, `--max-seconds`, `--pad-before` and `--pad-after` mean what they do for `find_highlights.mjs`. `--seed N` makes the random pick repeatable.
 - **How it looks.** Every other option goes to `slp2video` unchanged: `--characters-only` (or `--hide-stage`), `--keep-background`, `--model FILE` or `--model logo`, `--animelee`, `--static-camera`, `--crt` and its `--crt-*` options, `--bg-color`, `--format mov|mp4`, `--scale`, `--hud`/`--no-hud`, `--shy-guy-sprite`, `-o FILE` and the rest (`python3 ../AlphaSolveVideo/tools/slp2video/slp2video.py --help`). Options after a lone `--` go on to `slp2alpha render`.
 - **Only combos it can render that way.** With the stage drawn (the default), only Battlefield and Dream Land, the stages whose background can be removed; with `--shy-guy-sprite`, Yoshi's Story; with `--model`, the six legal stages; with `--characters-only` or `--keep-background`, any stage. Of the 508 KO combos by the five characters here, 171 are on Battlefield or Dream Land.
 - **Checked first.** The options are checked with `slp2video`'s own rules, and Blender, the model, the CRT renderer and the ISOs are looked for, before anything is scanned or rendered.

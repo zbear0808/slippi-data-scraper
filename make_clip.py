@@ -3,6 +3,7 @@
 
     ./make_clip.py --attacker puff --kills-only --characters-only --animelee
     ./make_clip.py --type edgeguard,early-kill --attacker kirby --keep-background
+    ./make_clip.py --type moonwalk,edge-cancel --attacker yoshi,pikachu --then-hit --keep-background
     ./make_clip.py --attacker kirby --kills-only --model logo --crt --format mp4
     ./make_clip.py --stage bf,dl --min-damage 60 --dry-run        # only say which clip and command
 
@@ -29,10 +30,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FINDER = HERE / "find_highlights.mjs"
+TECH = HERE / "tech.mjs"
 CACHE = HERE / "cache"
 DEFAULT_ALPHASOLVE = HERE.parent / "AlphaSolveVideo"
 BATTLEFIELD, YOSHIS_STORY = 31, 8
-KINDS = ("combo", "zero-to-death", "edgeguard", "early-kill", "comeback")
+KINDS = ("combo", "zero-to-death", "edgeguard", "early-kill", "comeback",
+         "rare-kill", "moonwalk", "edge-cancel", "wave-chain")
 # slp2video hands these to slp2alpha, which runs in its own folder, so a relative path would break there
 CHILD_PATH_FLAGS = ("--iso", "--dolphin", "--ffmpeg")
 
@@ -75,8 +78,12 @@ def build_parser():
     )
     g = p.add_argument_group("which highlight")
     g.add_argument("--type", metavar="KINDS",
-                   help="combo (default), zero-to-death, edgeguard, early-kill, comeback, or all; several with commas")
+                   help="combo (default), zero-to-death, edgeguard, early-kill, comeback, rare-kill, moonwalk, "
+                        "edge-cancel, wave-chain, or all; several with commas (find_highlights.mjs --help says what each is)")
     g.add_argument("--kill-percent", type=count, metavar="N", help="early-kill: KO at N percent or less (default: 60)")
+    g.add_argument("--max-share", metavar="PCT",
+                   help="rare-kill: the move is at most PCT percent of that character's KOs (default: 1)")
+    g.add_argument("--then-hit", action="store_true", help="moonwalk and wave-chain: only ones straight into a hit")
     g.add_argument("--attacker", metavar="NAMES", help="characters landing the combo, e.g. puff,kirby")
     g.add_argument("--victim", metavar="NAMES", help="characters it lands on")
     g.add_argument("--stage", metavar="NAMES", help="stages, e.g. bf,dl,fd,ps,fod,ys")
@@ -87,8 +94,9 @@ def build_parser():
     g.add_argument("--min-damage", type=count, metavar="N", help="at least N percent")
     g.add_argument("--min-seconds", type=count, metavar="N", help="combo at least N seconds long")
     g.add_argument("--max-seconds", type=count, metavar="N", help="combo at most N seconds long")
-    g.add_argument("--pad-before", type=count, metavar="N", help="frames of lead-in before the combo (default: 90)")
-    g.add_argument("--pad-after", type=count, metavar="N", help="frames after it (default: 60)")
+    g.add_argument("--pad-before", type=count, metavar="N",
+                   help="frames of lead-in before the highlight (default: 90; 30 for rare-kill and the movement tech)")
+    g.add_argument("--pad-after", type=count, metavar="N", help="frames after it (default: 60; 30 for those)")
     g.add_argument("--seed", type=int, help="make the random pick repeatable")
 
     o = p.add_argument_group("this script")
@@ -113,7 +121,7 @@ def check_kinds(text):
 
 def finder_args(args):
     out = []
-    for flag, value in (("--type", args.type), ("--kill-percent", args.kill_percent),
+    for flag, value in (("--type", args.type), ("--kill-percent", args.kill_percent), ("--max-share", args.max_share),
                         ("--attacker", args.attacker), ("--victim", args.victim), ("--stage", args.stage),
                         ("--min-moves", args.min_moves), ("--max-repeat", args.max_repeat),
                         ("--min-damage", args.min_damage), ("--min-seconds", args.min_seconds),
@@ -121,7 +129,7 @@ def finder_args(args):
                         ("--pad-after", args.pad_after)):
         if value is not None:
             out += [flag, str(value)]
-    return out + (["--kills-only"] if args.kills_only else [])
+    return out + (["--kills-only"] if args.kills_only else []) + (["--then-hit"] if args.then_hit else [])
 
 
 # ---------------------------------------------------------------- the combos
@@ -147,7 +155,7 @@ def cache_path(data: Path, extra):
         slippi_js = json.loads((HERE / "node_modules/@slippi/slippi-js/package.json").read_text())["version"]
     except OSError:
         raise Fail("slippi-js isn't installed: run `npm install` in this folder") from None
-    key = json.dumps({"finder": hashlib.sha1(FINDER.read_bytes()).hexdigest(), "slippi-js": slippi_js,
+    key = json.dumps({"finder": hashlib.sha1(FINDER.read_bytes() + TECH.read_bytes()).hexdigest(), "slippi-js": slippi_js,
                       "data": str(data), "replays": data_fingerprint(data), "args": extra}, sort_keys=True)
     return CACHE / f"combos-{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
 
@@ -175,6 +183,8 @@ def find_combos(data: Path, extra, rescan: bool):
 def describe(clip):
     who = f"{clip['attacker']['character']} -> {clip['victim']['character']}"
     kinds = clip.get("types") or ["combo"]
+    if clip.get("detail"):  # rare-kill and the movement tech say what they are themselves
+        return f"{' + '.join(kinds)}: {who}, {clip['detail']}, {clip['seconds']:g} s, {clip['stage']}"
     ko = f", KO at {clip['killPercent']:g}%" if clip.get("didKill") and "killPercent" in clip else " (KO)" if clip["didKill"] else ""
     behind = f", from {clip['stocksBehind']} stocks behind" if "comeback" in kinds else ""
     return (f"{' + '.join(kinds)}: {who}, {clip['moves']} moves, {clip['damage']:g}%{ko}{behind}, "
