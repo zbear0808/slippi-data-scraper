@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { Frames, SlippiGame, characters, moves, stages } from "@slippi/slippi-js";
-import { findTech, killedBy } from "./tech.mjs";
+import { describeMoves, findTech, killedBy, matchSequence, parseSequence } from "./tech.mjs";
 
 const SCRIPT = fileURLToPath(import.meta.url);
 
@@ -52,9 +52,25 @@ Which ones
   --max-share PCT    rare-kill: the move is at most PCT percent of that character's KOs in the games scanned
                      (default 1); characters with fewer than 50 KOs there are left out
   --then-hit         moonwalk and wave-chain: only ones straight into a hit (within 30 frames, before being hit)
+  --sequence STEPS   only combos and punishes with these moves in this order, e.g. "waveshine*2" or
+                     "uair:weak:falling,shine" or "moonwalk,..,fsmash" (see Sequences below)
   --attacker NAMES   only combos by these characters, e.g. puff,kirby
   --victim NAMES     only combos on these characters
   --stage NAMES      only on these stages, e.g. battlefield,dl (also bf, fd, fod, ps, ys, or a full stage name)
+
+Sequences (--sequence, steps separated by commas; steps next to each other are back to back)
+  a move             jab ftilt utilt dtilt fsmash usmash dsmash nair fair bair uair dair neutral-b side-b
+                     up-b down-b dash pummel fthrow bthrow uthrow dthrow; throw, aerial or any for a group
+  shine              Fox's or Falco's down-b;  waveshine: a shine wavedashed out of (the same as shine:wd)
+  :weak  :strong     an aerial's hits all came from a weaker hitbox window, or one from its strongest (from
+                     slippi-js's frame data: Fox's uair kicks 5% on its frames 8-9, 13% on 11-14)
+  :falling  :rising  the attacker was moving down, or up, into the move's first hit
+  :wd                the attacker wavedashed out of the move (jump squat to landing in 10 frames, within 20)
+  moonwalk           the attacker moonwalked (as --type moonwalk finds them)
+  ..                 anything, or nothing, in between
+  STEP*N             N of that step in a row, e.g. waveshine*3
+  With --sequence, any length of combo will do (--min-moves still applies if given), and rare-kill, moonwalk,
+  edge-cancel and wave-chain aren't listed (they have no moves).
 
 Output
   -o, --out FILE     where to write the list (default highlights.json)
@@ -190,12 +206,35 @@ function analyze(file, options) {
   const winner = gameWinner(settings, stats);
   const pads = (types) => (types.every((t) => SHORT_KINDS.includes(t))
     ? [options.padBefore ?? 30, options.padAfter ?? 30] : [options.padBefore ?? 90, options.padAfter ?? 60]);
+  const moonwalks = new Map();
+  const moonwalksOf = (player, opponent) => {
+    if (!moonwalks.has(player)) {
+      moonwalks.set(player, findTech(frames, player, opponent, new Set(["moonwalk"])));
+    }
+    return moonwalks.get(player);
+  };
+  // the moves of a combo or punish (and the attacker's moonwalks during it) that --sequence matches, or null
+  const sequenceMatch = (punish, endFrame) => {
+    const events = describeMoves(frames, punish.lastHitBy, punish.playerIndex, punish.moves, endFrame);
+    if (options.sequence.some((step) => step.moonwalk)) {
+      for (const m of moonwalksOf(punish.lastHitBy, punish.playerIndex)) {
+        if (m.startFrame >= punish.startFrame && m.startFrame <= endFrame) events.push({ moonwalk: true, frame: m.startFrame });
+      }
+      events.sort((a, b) => a.frame - b.frame);
+    }
+    return matchSequence(options.sequence, events, playerAt(punish.lastHitBy)?.characterId);
+  };
   const entry = (punish, types, extra) => {
     // slippi-js's playerIndex is the player being hit
     const attacker = playerAt(punish.lastHitBy);
     const victim = playerAt(punish.playerIndex);
     if (!attacker || !victim) return null;
     const endFrame = punish.endFrame ?? stats.lastFrame;
+    let matched = null;
+    if (options.sequence) {
+      matched = sequenceMatch(punish, endFrame);
+      if (!matched) return null;
+    }
     const endPercent = punish.endPercent ?? punish.currentPercent;
     const [padBefore, padAfter] = pads(types);
     return {
@@ -222,6 +261,7 @@ function analyze(file, options) {
       stage: settings.stageId == null ? "Unknown" : stages.getStageName(settings.stageId),
       stageId: settings.stageId ?? null,
       moveList: punish.moves.map((move) => moves.getMoveShortName(move.moveId)),
+      ...(matched && { sequence: options.sequenceText, sequenceFrames: matched }),
       attackerId: attacker.characterId,
       victimId: victim.characterId,
     };
@@ -230,7 +270,8 @@ function analyze(file, options) {
   // a highlight passes the filters on its own, as the kind it is: combos need 5 moves by default, the rest 1
   const passes = (h, isCombo) => {
     if (!h) return false;
-    const minMoves = options.minMoves ?? (isCombo ? 5 : 1);
+    // with --sequence the sequence is what makes it interesting, so any length of combo will do
+    const minMoves = options.minMoves ?? (isCombo && !options.sequence ? 5 : 1);
     if (h.moves < minMoves || h.longestRepeat > options.maxRepeat) return false;
     if (options.attackers && !options.attackers.includes(h.attackerId)) return false;
     if (options.victims && !options.victims.includes(h.victimId)) return false;
@@ -275,7 +316,7 @@ function analyze(file, options) {
   // are counted, to tell how rare each move is; the ones that pass the filters may be rare-kill highlights,
   // which main() decides once it has the counts from every game.
   const kills = [];
-  if (options.types.includes("rare-kill")) {
+  if (options.types.includes("rare-kill") && !options.sequence) {
     for (const punish of stats.conversions) {
       const last = punish.moves.at(-1);
       if (!punish.didKill || !last) continue;
@@ -296,7 +337,7 @@ function analyze(file, options) {
     }
   }
 
-  const tech = new Set(options.types.filter((t) => TECH_KINDS.includes(t)));
+  const tech = new Set(options.sequence ? [] : options.types.filter((t) => TECH_KINDS.includes(t)));
   if (tech.size) {
     for (const player of settings.players) {
       const opponent = settings.players.find((p) => p !== player);
@@ -467,6 +508,14 @@ function stageIds(list) {
     });
 }
 
+function sequenceSteps(text) {
+  try {
+    return parseSequence(text);
+  } catch (error) {
+    throw new UsageError(error.message);
+  }
+}
+
 function whole(name, value, fallback) {
   if (value === undefined) return fallback;
   const n = Number(value);
@@ -529,6 +578,7 @@ function parseCommandLine() {
         "kill-percent": { type: "string" },
         "max-share": { type: "string" },
         "then-hit": { type: "boolean" },
+        sequence: { type: "string" },
         attacker: { type: "string" },
         victim: { type: "string" },
         stage: { type: "string" },
@@ -554,6 +604,10 @@ async function main() {
     return 0;
   }
   const types = highlightTypes(values.type);
+  if (values.sequence !== undefined && types.every((t) => SHORT_KINDS.includes(t))) {
+    throw new UsageError("--sequence looks at the moves of combos and punishes; rare-kill, moonwalk, edge-cancel and " +
+      "wave-chain have none (use --type combo, or another kind with moves)");
+  }
   values.sort ??= types.every((t) => SHORT_KINDS.includes(t)) ? "score" : "damage";
   if (!(values.sort in SORTS)) throw new UsageError(`--sort must be one of: ${Object.keys(SORTS).join(", ")}`);
   const maxShare = values["max-share"] === undefined ? 1 : Number(values["max-share"]);
@@ -562,6 +616,8 @@ async function main() {
     types,
     killPercent: whole("kill-percent", values["kill-percent"], 60),
     thenHit: Boolean(values["then-hit"]),
+    sequence: values.sequence === undefined ? undefined : sequenceSteps(values.sequence),
+    sequenceText: values.sequence,
     minMoves: values["min-moves"] === undefined ? undefined : whole("min-moves", values["min-moves"]),
     maxRepeat: whole("max-repeat", values["max-repeat"], 8) || Infinity,
     minDamage: whole("min-damage", values["min-damage"], 0),

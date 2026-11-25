@@ -57,6 +57,21 @@ Things to know:
 - A punish ends 45 frames after the opponent gets control back, so an edgeguard can include a recovery attempt or two between hits: half are under 2.6 s, one in ten is over 5.9 s, and the longest is 28 s. `--max-seconds` keeps them short.
 - Under 20%, an early kill is usually a single hit (57% of them), often long before the KO: about three quarters come more than 1.5 s after the last hit, because the opponent is sent off the stage and doesn't make it back. A third of them are edgeguards too.
 
+### Move sequences
+
+`--sequence STEPS` keeps only combos and punishes whose moves come in this order (`node find_highlights.mjs --help` has the full list):
+
+```sh
+node find_highlights.mjs --attacker fox --sequence "waveshine*2"               # two waveshines in a row (144 here)
+node find_highlights.mjs --attacker fox --sequence "uair:weak:falling,shine"   # a weak-hit falling up-air into a shine (10)
+node find_highlights.mjs --sequence "moonwalk,..,fsmash"                       # a moonwalk, then later a forward smash
+```
+
+- A step is a move (`uair`, `fthrow`, `down-b`, or a group: `aerial`, `throw`, `any`), `shine` (Fox's or Falco's down-b), `waveshine` (a shine wavedashed out of), or `moonwalk`. Steps next to each other are back to back; `..` allows anything, or nothing, in between; `STEP*N` is N in a row.
+- Modifiers: `:weak` / `:strong` (an aerial's hits all came from a weaker hitbox window, or one from its strongest, by slippi-js's frame data: Fox's up-air kicks 5% on its frames 8-9 and 13% on 11-14), `:falling` / `:rising` (the attacker was moving down or up into the first hit), and `:wd` (wavedashed out of it).
+- With `--sequence`, a combo of any length will do. Each match has `sequence` and `sequenceFrames` (the frame of each step).
+- Checked: a `waveshine*2` clip rendered shows Fox shining Yoshi, jumping and wavedashing out, twice. Of 650 Fox up-airs, the ones called weak dealt at most 5% on the first hit, and the strong ones mostly 13%.
+
 ### Filters
 
 By default it keeps combos of at least 5 moves and skips the ones that repeat a single move more than 8 times in a row (Ice Climbers' pummel chains, jab locks, and other infinites). It writes the 100 with the most damage. For the other kinds, a single move is enough (a one-hit edgeguard is still one). Change that with `--min-moves`, `--max-repeat`, `--min-damage`, `--min-seconds`, `--max-seconds`, `--kills-only`, `--attacker`, `--victim`, `--stage`, `--sort` and `--top`. A search for one character or stage skips the other games without reading them, so `--attacker kirby` takes 15 seconds instead of 3 minutes.

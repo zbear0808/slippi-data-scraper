@@ -4,6 +4,8 @@
     ./make_clip.py --attacker puff --kills-only --characters-only --animelee
     ./make_clip.py --type edgeguard,early-kill --attacker kirby --keep-background
     ./make_clip.py --type moonwalk,edge-cancel --attacker yoshi,pikachu --then-hit --keep-background
+    ./make_clip.py --attacker fox --sequence "waveshine*2" --characters-only
+    ./make_clip.py --attacker fox --sequence "uair:weak:falling,..,shine" --keep-background
     ./make_clip.py --attacker kirby --kills-only --model logo --crt --format mp4
     ./make_clip.py --stage bf,dl --min-damage 60 --dry-run        # only say which clip and command
 
@@ -84,6 +86,9 @@ def build_parser():
     g.add_argument("--max-share", metavar="PCT",
                    help="rare-kill: the move is at most PCT percent of that character's KOs (default: 1)")
     g.add_argument("--then-hit", action="store_true", help="moonwalk and wave-chain: only ones straight into a hit")
+    g.add_argument("--sequence", metavar="STEPS",
+                   help='combos with these moves in this order, e.g. "waveshine*2", "uair:weak:falling,shine" or '
+                        '"moonwalk,..,fsmash" (node find_highlights.mjs --help explains the steps)')
     g.add_argument("--attacker", metavar="NAMES", help="characters landing the combo, e.g. puff,kirby")
     g.add_argument("--victim", metavar="NAMES", help="characters it lands on")
     g.add_argument("--stage", metavar="NAMES", help="stages, e.g. bf,dl,fd,ps,fod,ys")
@@ -119,6 +124,21 @@ def check_kinds(text):
         raise Fail(f"unknown --type {','.join(unknown) or text!r}; use one or more of: {', '.join(KINDS)}, all")
 
 
+def check_sequence(text):
+    """--sequence is parsed by tech.mjs; ask it now rather than after the scan has started."""
+    if text is None:
+        return
+    node = shutil.which("node")
+    if not node:
+        raise Fail("node isn't installed (needed to read the replays)")
+    check = subprocess.run([node, "--input-type=module", "-e",
+                            "import { parseSequence } from './tech.mjs';"
+                            "try { parseSequence(process.argv[1]); } catch (e) { console.error(e.message); process.exit(2); }",
+                            text], cwd=HERE, capture_output=True, text=True)
+    if check.returncode:
+        raise Fail(check.stderr.strip().splitlines()[-1] if check.stderr.strip() else f"--sequence {text!r} can't be read")
+
+
 def finder_args(args):
     out = []
     for flag, value in (("--type", args.type), ("--kill-percent", args.kill_percent), ("--max-share", args.max_share),
@@ -126,7 +146,7 @@ def finder_args(args):
                         ("--min-moves", args.min_moves), ("--max-repeat", args.max_repeat),
                         ("--min-damage", args.min_damage), ("--min-seconds", args.min_seconds),
                         ("--max-seconds", args.max_seconds), ("--pad-before", args.pad_before),
-                        ("--pad-after", args.pad_after)):
+                        ("--pad-after", args.pad_after), ("--sequence", args.sequence)):
         if value is not None:
             out += [flag, str(value)]
     return out + (["--kills-only"] if args.kills_only else []) + (["--then-hit"] if args.then_hit else [])
@@ -187,8 +207,12 @@ def describe(clip):
         return f"{' + '.join(kinds)}: {who}, {clip['detail']}, {clip['seconds']:g} s, {clip['stage']}"
     ko = f", KO at {clip['killPercent']:g}%" if clip.get("didKill") and "killPercent" in clip else " (KO)" if clip["didKill"] else ""
     behind = f", from {clip['stocksBehind']} stocks behind" if "comeback" in kinds else ""
-    return (f"{' + '.join(kinds)}: {who}, {clip['moves']} moves, {clip['damage']:g}%{ko}{behind}, "
+    line = (f"{' + '.join(kinds)}: {who}, {clip['moves']} moves, {clip['damage']:g}%{ko}{behind}, "
             f"{clip['seconds']:g} s, {clip['stage']}")
+    if clip.get("sequence"):
+        line += f"\n  moves: {', '.join(clip['moveList'])}; {clip['sequence']} at frames " + \
+            ", ".join(str(f) for f in clip["sequenceFrames"])
+    return line
 
 
 # ---------------------------------------------------------------- slp2video
@@ -329,6 +353,7 @@ def new_folder(parent: Path, clip) -> Path:
 # ---------------------------------------------------------------- the command
 def run(args, forwarded, passthrough):
     check_kinds(args.type)
+    check_sequence(args.sequence)
     root = Path(args.alphasolve or os.environ.get("ALPHASOLVE_DIR") or DEFAULT_ALPHASOLVE).expanduser().resolve()
     video_argv = absolute_child_paths((["--characters-only"] if args.hide_stage else []) + forwarded)
     video = Video(load_slp2video(root), video_argv, passthrough)
