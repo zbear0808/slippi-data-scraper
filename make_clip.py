@@ -4,6 +4,7 @@
     ./make_clip.py --attacker puff --kills-only --characters-only --animelee
     ./make_clip.py --type edgeguard,early-kill --attacker kirby --keep-background
     ./make_clip.py --type moonwalk,edge-cancel --attacker yoshi,pikachu --then-hit --keep-background
+    ./make_clip.py --with moonwalk,edge-cancel --attacker puff,pikachu --keep-background   # tech mid-combo
     ./make_clip.py --attacker fox --sequence "waveshine*2" --characters-only
     ./make_clip.py --attacker fox --sequence "uair:weak:falling,..,shine" --keep-background
     ./make_clip.py --attacker kirby --kills-only --model logo --crt --format mp4
@@ -37,7 +38,7 @@ CACHE = HERE / "cache"
 DEFAULT_ALPHASOLVE = HERE.parent / "AlphaSolveVideo"
 BATTLEFIELD, YOSHIS_STORY = 31, 8
 KINDS = ("combo", "zero-to-death", "edgeguard", "early-kill", "comeback",
-         "rare-kill", "moonwalk", "edge-cancel", "wave-chain")
+         "rare-kill", "moonwalk", "edge-cancel")
 # slp2video hands these to slp2alpha, which runs in its own folder, so a relative path would break there
 CHILD_PATH_FLAGS = ("--iso", "--dolphin", "--ffmpeg")
 
@@ -81,11 +82,14 @@ def build_parser():
     g = p.add_argument_group("which highlight")
     g.add_argument("--type", metavar="KINDS",
                    help="combo (default), zero-to-death, edgeguard, early-kill, comeback, rare-kill, moonwalk, "
-                        "edge-cancel, wave-chain, or all; several with commas (find_highlights.mjs --help says what each is)")
+                        "edge-cancel, or all; several with commas (find_highlights.mjs --help says what each is)")
     g.add_argument("--kill-percent", type=count, metavar="N", help="early-kill: KO at N percent or less (default: 60)")
     g.add_argument("--max-share", metavar="PCT",
                    help="rare-kill: the move is at most PCT percent of that character's KOs (default: 1)")
-    g.add_argument("--then-hit", action="store_true", help="moonwalk and wave-chain: only ones straight into a hit")
+    g.add_argument("--then-hit", action="store_true", help="moonwalk: only ones straight into a hit")
+    g.add_argument("--with", dest="with_tech", metavar="TECH",
+                   help="combos with a moonwalk or an edge cancel in the middle (moonwalk, edge-cancel, or both "
+                        "with a comma: either will do)")
     g.add_argument("--sequence", metavar="STEPS",
                    help='combos with these moves in this order, e.g. "waveshine*2", "uair:weak:falling,shine" or '
                         '"moonwalk,..,fsmash" (node find_highlights.mjs --help explains the steps)')
@@ -124,6 +128,23 @@ def check_kinds(text):
         raise Fail(f"unknown --type {','.join(unknown) or text!r}; use one or more of: {', '.join(KINDS)}, all")
 
 
+TECH_NAMES = ("moonwalk", "edge-cancel")
+SHORT_KINDS = ("rare-kill", "moonwalk", "edge-cancel")
+
+
+def check_with(text, kinds):
+    if text is None:
+        return
+    asked = [t.strip().lower() for t in text.split(",") if t.strip()]
+    unknown = [t for t in asked if t not in TECH_NAMES]
+    if unknown or not asked:
+        raise Fail(f"unknown --with {','.join(unknown) or text!r}; use moonwalk or edge-cancel, or both with a comma")
+    asked_kinds = [k.strip().lower() for k in (kinds or "combo").split(",") if k.strip()]
+    if "all" not in asked_kinds and all(k in SHORT_KINDS for k in asked_kinds):
+        raise Fail("--with looks at combos and punishes; rare-kill, moonwalk and edge-cancel aren't "
+                   "(leave out --type, or use a kind with moves)")
+
+
 def check_sequence(text):
     """--sequence is parsed by tech.mjs; ask it now rather than after the scan has started."""
     if text is None:
@@ -146,7 +167,7 @@ def finder_args(args):
                         ("--min-moves", args.min_moves), ("--max-repeat", args.max_repeat),
                         ("--min-damage", args.min_damage), ("--min-seconds", args.min_seconds),
                         ("--max-seconds", args.max_seconds), ("--pad-before", args.pad_before),
-                        ("--pad-after", args.pad_after), ("--sequence", args.sequence)):
+                        ("--pad-after", args.pad_after), ("--sequence", args.sequence), ("--with", args.with_tech)):
         if value is not None:
             out += [flag, str(value)]
     return out + (["--kills-only"] if args.kills_only else []) + (["--then-hit"] if args.then_hit else [])
@@ -209,6 +230,8 @@ def describe(clip):
     behind = f", from {clip['stocksBehind']} stocks behind" if "comeback" in kinds else ""
     line = (f"{' + '.join(kinds)}: {who}, {clip['moves']} moves, {clip['damage']:g}%{ko}{behind}, "
             f"{clip['seconds']:g} s, {clip['stage']}")
+    for tech in clip.get("tech") or []:
+        line += f"\n  {tech['kind']} at frame {tech['frame']}: {tech['detail']}"
     if clip.get("sequence"):
         line += f"\n  moves: {', '.join(clip['moveList'])}; {clip['sequence']} at frames " + \
             ", ".join(str(f) for f in clip["sequenceFrames"])
@@ -354,6 +377,7 @@ def new_folder(parent: Path, clip) -> Path:
 def run(args, forwarded, passthrough):
     check_kinds(args.type)
     check_sequence(args.sequence)
+    check_with(args.with_tech, args.type)
     root = Path(args.alphasolve or os.environ.get("ALPHASOLVE_DIR") or DEFAULT_ALPHASOLVE).expanduser().resolve()
     video_argv = absolute_child_paths((["--characters-only"] if args.hide_stage else []) + forwarded)
     video = Video(load_slp2video(root), video_argv, passthrough)

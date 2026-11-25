@@ -1,5 +1,5 @@
-// Movement tech in a replay's frames: moonwalks, edge cancels into a hit, and chains of wavedashes and
-// wavelands. find_highlights.mjs turns what these return into highlights.
+// Movement tech in a replay's frames: moonwalks and edge cancels into a hit, and the moves of a combo in detail
+// (--sequence). find_highlights.mjs turns what these return into highlights.
 
 import { State, framedata } from "@slippi/slippi-js";
 
@@ -12,11 +12,6 @@ const MOONWALK_MIN_DISTANCE = 15;
 // how far back it has to slide, and for how many frames
 const MOONWALK_MIN_SLIDE = 6;
 const MOONWALK_MIN_FRAMES = 3;
-// a wavedash that slides less than this is one done in place, which isn't much to look at
-const WAVE_MIN_SLIDE = 5;
-// the next wavedash of a chain starts at most this many frames after the last one's landing ends
-const WAVE_CHAIN_GAP = 40;
-export const WAVE_CHAIN_MIN = 3;
 // a hit this many frames after the tech counts as coming out of it
 const HIT_WINDOW = 30;
 
@@ -55,7 +50,6 @@ export function findTech(frames, player, opponent, wanted) {
   const numbers = Object.keys(frames).map(Number).sort((a, b) => a - b);
   const post = (f) => frames[f]?.players?.[player]?.post;
   const found = [];
-  const waves = [];
   const recent = []; // the last frames: {f, s, x, y}
   let dash = null;
 
@@ -70,35 +64,6 @@ export function findTech(frames, player, opponent, wanted) {
     if (!prev) continue;
     const newAction = cur.s !== prev.s;
 
-    // A wavedash or waveland: a special landing straight out of an air dodge (slippi-js's own test, which also
-    // tells the two apart), followed to the end of the landing to see how far it slid.
-    if (wanted.has("wave-chain") && newAction && cur.s === State.LANDING_FALL_SPECIAL && isJumpOrAirDodge(prev.s)) {
-      const before = recent.slice(-16, -1);
-      const dodge = before.findIndex((r) => r.s === State.AIR_DODGE);
-      if (dodge !== -1 && new Set(before.map((r) => r.s)).size > 1) {
-        const knee = before.findLastIndex((r) => r.s === State.ACTION_KNEE_BEND);
-        const airborne = before.filter((r) => r.s > State.CONTROLLED_JUMP_START && r.s <= State.CONTROLLED_JUMP_END).length;
-        const waveland = knee === -1 || (airborne >= 5 && Math.abs(cur.y - before[knee].y) > 0.1);
-        let end = f;
-        let endX = cur.x;
-        let offEdge = false;
-        for (let k = n + 1; k < numbers.length && k < n + 40; k++) {
-          const q = post(numbers[k]);
-          if (!q) break;
-          if (q.actionStateId !== State.LANDING_FALL_SPECIAL) {
-            offEdge = q.isAirborne === true;
-            break;
-          }
-          end = numbers[k];
-          endX = q.positionX;
-        }
-        const slide = Math.abs(endX - cur.x);
-        if (slide >= WAVE_MIN_SLIDE && !offEdge) {
-          waves.push({ waveland, startFrame: knee !== -1 ? before[knee].f : before[dodge].f, landFrame: f, endFrame: end, slide });
-        }
-      }
-    }
-
     // An edge cancel: an aerial's landing lag cut short by sliding off an edge, sooner than an L-cancel would end
     // it (slippi-js's own test), with a hit straight after.
     if (wanted.has("edge-cancel") && newAction && isAerialLanding(prev.s) && (cur.s === State.FALL || cur.s === State.TEETER)) {
@@ -108,7 +73,7 @@ export function findTech(frames, player, opponent, wanted) {
       const hit = data && landing < data.lcancelledLandingLag ? hitAfter(frames, player, opponent, f) : null;
       if (hit) {
         found.push({
-          kind: "edge-cancel", startFrame: recent.at(-2 - landing + 1).f, endFrame: hit, hitFrame: hit,
+          kind: "edge-cancel", startFrame: recent.at(-2 - landing + 1).f, endFrame: hit, hitFrame: hit, techFrame: f,
           aerial: AERIAL_LANDINGS[prev.s], landingFrames: landing, lCancelledLag: data.lcancelledLandingLag,
           detail: `${AERIAL_LANDINGS[prev.s]} edge cancelled after ${landing} frames of landing lag ` +
             `(${data.lcancelledLandingLag} with an L-cancel), hit ${hit - f} frames later`,
@@ -136,6 +101,7 @@ export function findTech(frames, player, opponent, wanted) {
             const hit = hitAfter(frames, player, opponent, dash.endFrame);
             found.push({
               kind: "moonwalk", startFrame: dash.startFrame, endFrame: hit ?? dash.endFrame, hitFrame: hit,
+              slideStart: dash.slideStart, techFrame: dash.endFrame,
               slide: dash.back, slideFrames: dash.backFrames,
               detail: `slides back ${dash.back.toFixed(0)} units over ${dash.backFrames} frames` + (hit ? ", then hits" : ""),
             });
@@ -146,27 +112,6 @@ export function findTech(frames, player, opponent, wanted) {
     }
   }
 
-  // chains: one wavedash or waveland after another
-  let chain = [];
-  for (const wave of [...waves, null]) {
-    if (wave && chain.length && wave.startFrame - chain.at(-1).endFrame <= WAVE_CHAIN_GAP) {
-      chain.push(wave);
-      continue;
-    }
-    if (chain.length >= WAVE_CHAIN_MIN) {
-      const last = chain.at(-1);
-      const hit = hitAfter(frames, player, opponent, last.endFrame);
-      const wavelands = chain.filter((w) => w.waveland).length;
-      const distance = chain.reduce((sum, w) => sum + w.slide, 0);
-      found.push({
-        kind: "wave-chain", startFrame: chain[0].startFrame, endFrame: hit ?? last.endFrame, hitFrame: hit,
-        chain: chain.length, wavedashes: chain.length - wavelands, wavelands, slide: distance,
-        detail: `${chain.length} in a row (${chain.length - wavelands} wavedashes, ${wavelands} wavelands, ` +
-          `${distance.toFixed(0)} units)` + (hit ? ", then hits" : ""),
-      });
-    }
-    chain = wave ? [wave] : [];
-  }
   return found;
 }
 
@@ -264,9 +209,11 @@ const ALIASES = { upair: "uair", "up-air": "uair", "dash-attack": "dash", "down-
                   "back-air": "bair", "neutral-air": "nair", "*": "any" };
 const MODIFIERS = ["weak", "strong", "falling", "rising", "wd"];
 const SPACIES = [2, 20]; // Fox and Falco, whose down-b is the shine
+// movement tech a sequence step can be: what findTech finds
+export const TECH_STEPS = ["moonwalk", "edge-cancel"];
 
 // "uair:weak:falling, shine*2, .., moonwalk" -> steps. A step is a move (with modifiers that must all hold), the
-// shortcut `waveshine` (a shine wavedashed out of), `moonwalk` (the attacker moonwalks), or `..` (anything, or
+// shortcut `waveshine` (a shine wavedashed out of), `moonwalk` or `edge-cancel` (the attacker did it), or `..` (anything, or
 // nothing, in between). `STEP*N` is N of that step in a row. Steps without `..` between them are back to back.
 export function parseSequence(text) {
   const steps = [];
@@ -281,9 +228,9 @@ export function parseSequence(text) {
     let [name, ...mods] = body.split(":").map((s) => s.trim());
     name = ALIASES[name] ?? name;
     let step;
-    if (name === "moonwalk") {
-      if (mods.length) throw new Error(`"${raw}": moonwalk takes no modifiers`);
-      step = { moonwalk: true };
+    if (TECH_STEPS.includes(name)) {
+      if (mods.length) throw new Error(`"${raw}": ${name} takes no modifiers`);
+      step = { tech: name };
     } else {
       if (name === "waveshine") {
         name = "shine";
@@ -291,7 +238,7 @@ export function parseSequence(text) {
       }
       const shine = name === "shine";
       if (!shine && !(name in MOVE_NAMES)) {
-        throw new Error(`unknown move "${name}" in --sequence; use one of: ${[...Object.keys(MOVE_NAMES), "shine", "waveshine", "moonwalk", ".."].join(", ")}`);
+        throw new Error(`unknown move "${name}" in --sequence; use one of: ${[...Object.keys(MOVE_NAMES), "shine", "waveshine", ...TECH_STEPS, ".."].join(", ")}`);
       }
       const bad = mods.filter((m) => !MODIFIERS.includes(m));
       if (bad.length) throw new Error(`unknown modifier ":${bad[0]}" in "${raw}"; use ${MODIFIERS.map((m) => `:${m}`).join(", ")}`);
@@ -311,14 +258,14 @@ export function parseSequence(text) {
 }
 
 const stepMatches = (step, event, attackerCharacter) => {
-  if (step.moonwalk) return event.moonwalk === true;
-  if (event.moonwalk) return false;
+  if (step.tech) return event.tech === step.tech;
+  if (event.tech) return false;
   if (step.moveIds && !step.moveIds.includes(event.moveId)) return false;
   if (step.shine && !SPACIES.includes(attackerCharacter)) return false;
   return step.mods.every((m) => (m === "wd" ? event.wavedash : event[m] === true));
 };
 
-// The frames of the first match of `steps` in `events` (moves and moonwalks in the order they happened), or null.
+// The frames of the first match of `steps` in `events` (moves and tech, in the order they happened), or null.
 export function matchSequence(steps, events, attackerCharacter) {
   const at = (s, e) => {
     if (s === steps.length) return [];

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { Frames, SlippiGame, characters, moves, stages } from "@slippi/slippi-js";
-import { describeMoves, findTech, killedBy, matchSequence, parseSequence } from "./tech.mjs";
+import { TECH_STEPS, describeMoves, findTech, killedBy, matchSequence, parseSequence } from "./tech.mjs";
 
 const SCRIPT = fileURLToPath(import.meta.url);
 
@@ -31,12 +31,12 @@ What kind (--type, one or more, comma separated; default combo)
                      hit to the KO
   moonwalk           sliding backward through a dash while still facing forward, 6 units or more
   edge-cancel        an aerial's landing lag cut short by sliding off an edge, straight into a hit
-  wave-chain         3 or more wavedashes or wavelands in a row (each one starting within 40 frames of the last)
   all                every kind
 zero-to-death, edgeguard, early-kill and comeback are punishes (slippi-js's conversions): they go on while the
 opponent is recovering or out of stun for up to 45 frames, so they include the hits that finish an edgeguard. A
 moment that is a combo and also one of these is listed once, over the punish's frames, with every kind it is.
-rare-kill, moonwalk, edge-cancel and wave-chain are listed on their own, over their own (short) frames.
+rare-kill, moonwalk and edge-cancel are listed on their own, over their own (short) frames. For a combo with a
+moonwalk or an edge cancel in the middle of it, use --with.
 
 Which ones
   --min-moves N      at least N moves landed; a move that hits several times, like Fox's drill, counts once
@@ -44,14 +44,17 @@ Which ones
   --max-repeat N     skip combos that land the same move more than N times in a row, which are wobbling, jab locks
                      and other infinites; 0 allows them (default 8)
   --min-damage N     at least N percent dealt (default 0)
-                     (these three don't apply to moonwalk, edge-cancel and wave-chain)
+                     (these three don't apply to moonwalk and edge-cancel)
   --min-seconds N    at least N seconds long (default: any length)
   --max-seconds N    at most N seconds long (default: any length)
   --kills-only       only combos that end in a KO (the other kinds always do)
   --kill-percent N   early-kill: the opponent's percent at the KO is at most N (default 60)
   --max-share PCT    rare-kill: the move is at most PCT percent of that character's KOs in the games scanned
                      (default 1); characters with fewer than 50 KOs there are left out
-  --then-hit         moonwalk and wave-chain: only ones straight into a hit (within 30 frames, before being hit)
+  --then-hit         moonwalk: only ones straight into a hit (within 30 frames, before being hit)
+  --with TECH        only combos and punishes with this movement tech in the middle of them: between the first
+                     hit and the last, by the player landing them. moonwalk or edge-cancel, or both with a comma
+                     (either will do). Any length of combo will do (--min-moves still applies if given)
   --sequence STEPS   only combos and punishes with these moves in this order, e.g. "waveshine*2" or
                      "uair:weak:falling,shine" or "moonwalk,..,fsmash" (see Sequences below)
   --attacker NAMES   only combos by these characters, e.g. puff,kirby
@@ -67,16 +70,17 @@ Sequences (--sequence, steps separated by commas; steps next to each other are b
   :falling  :rising  the attacker was moving down, or up, into the move's first hit
   :wd                the attacker wavedashed out of the move (jump squat to landing in 10 frames, within 20)
   moonwalk           the attacker moonwalked (as --type moonwalk finds them)
+  edge-cancel        the attacker edge cancelled an aerial (as --type edge-cancel finds them)
   ..                 anything, or nothing, in between
   STEP*N             N of that step in a row, e.g. waveshine*3
-  With --sequence, any length of combo will do (--min-moves still applies if given), and rare-kill, moonwalk,
-  edge-cancel and wave-chain aren't listed (they have no moves).
+  With --sequence, any length of combo will do (--min-moves still applies if given), and rare-kill, moonwalk
+  and edge-cancel aren't listed (they have no moves).
 
 Output
   -o, --out FILE     where to write the list (default highlights.json)
   --sort KEY         damage, moves, hits, seconds, kill-percent (lowest first), or score (how unusual: rarest
-                     kill, longest moonwalk or chain, quickest edge cancel); default damage, or score when
-                     every kind asked for is rare-kill, moonwalk, edge-cancel or wave-chain
+                     kill, longest moonwalk, quickest edge cancel); default damage, or score when every kind
+                     asked for is rare-kill, moonwalk or edge-cancel
   --top N            keep the best N; 0 keeps all (default 100)
   --pad-before N     frames before the highlight that clipStart starts at (default 90; 30 for the four kinds above)
   --pad-after N      frames after it that clipEnd stops at (default 60; 30 for the four kinds above)
@@ -96,10 +100,10 @@ const SORTS = {
   score: (a, b) => (b.percentile ?? -Infinity) - (a.percentile ?? -Infinity) || (b.score ?? 0) - (a.score ?? 0),
 };
 
-const TYPES = ["combo", "zero-to-death", "edgeguard", "early-kill", "comeback", "rare-kill", "moonwalk", "edge-cancel", "wave-chain"];
+const TYPES = ["combo", "zero-to-death", "edgeguard", "early-kill", "comeback", "rare-kill", "moonwalk", "edge-cancel"];
 // kinds that are a moment of their own, not a combo or punish: listed apart, short clips, sorted by score
-const SHORT_KINDS = ["rare-kill", "moonwalk", "edge-cancel", "wave-chain"];
-const TECH_KINDS = ["moonwalk", "edge-cancel", "wave-chain"];
+const SHORT_KINDS = ["rare-kill", "moonwalk", "edge-cancel"];
+const TECH_KINDS = ["moonwalk", "edge-cancel"];
 // what slippi-js counts as a move but isn't one to show off a KO with
 const NOT_KILL_MOVES = new Set(["edge", "edge-slow", "getup", "getup-slow", "misc", "unknown"]);
 const RARE_KILL_LEAD = 120;
@@ -206,23 +210,31 @@ function analyze(file, options) {
   const winner = gameWinner(settings, stats);
   const pads = (types) => (types.every((t) => SHORT_KINDS.includes(t))
     ? [options.padBefore ?? 30, options.padAfter ?? 30] : [options.padBefore ?? 90, options.padAfter ?? 60]);
-  const moonwalks = new Map();
-  const moonwalksOf = (player, opponent) => {
-    if (!moonwalks.has(player)) {
-      moonwalks.set(player, findTech(frames, player, opponent, new Set(["moonwalk"])));
-    }
-    return moonwalks.get(player);
+  // each player's moonwalks and edge cancels over the whole game, found once and only when asked for
+  const techCache = new Map();
+  const techOf = (player, opponent) => {
+    if (!techCache.has(player)) techCache.set(player, findTech(frames, player, opponent, new Set(TECH_STEPS)));
+    return techCache.get(player);
   };
-  // the moves of a combo or punish (and the attacker's moonwalks during it) that --sequence matches, or null
+  // the attacker's tech during a combo or punish: from its first hit to its end (techFrame is when the moonwalk's
+  // slide ends, or the edge cancel drops off the edge)
+  const techDuring = (punish, endFrame) =>
+    techOf(punish.lastHitBy, punish.playerIndex).filter((t) => t.techFrame > punish.startFrame && t.techFrame <= endFrame);
+  // the moves of a combo or punish (and the attacker's tech during it) that --sequence matches, or null
   const sequenceMatch = (punish, endFrame) => {
     const events = describeMoves(frames, punish.lastHitBy, punish.playerIndex, punish.moves, endFrame);
-    if (options.sequence.some((step) => step.moonwalk)) {
-      for (const m of moonwalksOf(punish.lastHitBy, punish.playerIndex)) {
-        if (m.startFrame >= punish.startFrame && m.startFrame <= endFrame) events.push({ moonwalk: true, frame: m.startFrame });
-      }
+    if (options.sequence.some((step) => step.tech)) {
+      for (const t of techDuring(punish, endFrame)) events.push({ tech: t.kind, frame: t.techFrame });
       events.sort((a, b) => a.frame - b.frame);
     }
     return matchSequence(options.sequence, events, playerAt(punish.lastHitBy)?.characterId);
+  };
+  // --with: the tech in the middle of a combo or punish, with a hit of it still to come after
+  const techInMiddle = (punish, endFrame) => {
+    const lastHit = punish.moves.at(-1)?.frame ?? -Infinity;
+    return techDuring(punish, endFrame)
+      .filter((t) => options.with.includes(t.kind) && t.techFrame < lastHit)
+      .map((t) => ({ kind: t.kind, frame: t.techFrame, detail: t.detail.replace(/, then hits$/, "") }));
   };
   const entry = (punish, types, extra) => {
     // slippi-js's playerIndex is the player being hit
@@ -235,6 +247,8 @@ function analyze(file, options) {
       matched = sequenceMatch(punish, endFrame);
       if (!matched) return null;
     }
+    const tech = options.with ? techInMiddle(punish, endFrame) : null;
+    if (tech && !tech.length) return null;
     const endPercent = punish.endPercent ?? punish.currentPercent;
     const [padBefore, padAfter] = pads(types);
     return {
@@ -262,6 +276,7 @@ function analyze(file, options) {
       stageId: settings.stageId ?? null,
       moveList: punish.moves.map((move) => moves.getMoveShortName(move.moveId)),
       ...(matched && { sequence: options.sequenceText, sequenceFrames: matched }),
+      ...(tech && { tech }),
       attackerId: attacker.characterId,
       victimId: victim.characterId,
     };
@@ -270,8 +285,8 @@ function analyze(file, options) {
   // a highlight passes the filters on its own, as the kind it is: combos need 5 moves by default, the rest 1
   const passes = (h, isCombo) => {
     if (!h) return false;
-    // with --sequence the sequence is what makes it interesting, so any length of combo will do
-    const minMoves = options.minMoves ?? (isCombo && !options.sequence ? 5 : 1);
+    // with --sequence or --with, that is what makes it interesting, so any length of combo will do
+    const minMoves = options.minMoves ?? (isCombo && !options.sequence && !options.with ? 5 : 1);
     if (h.moves < minMoves || h.longestRepeat > options.maxRepeat) return false;
     if (options.attackers && !options.attackers.includes(h.attackerId)) return false;
     if (options.victims && !options.victims.includes(h.victimId)) return false;
@@ -316,7 +331,7 @@ function analyze(file, options) {
   // are counted, to tell how rare each move is; the ones that pass the filters may be rare-kill highlights,
   // which main() decides once it has the counts from every game.
   const kills = [];
-  if (options.types.includes("rare-kill") && !options.sequence) {
+  if (options.types.includes("rare-kill") && !options.sequence && !options.with) {
     for (const punish of stats.conversions) {
       const last = punish.moves.at(-1);
       if (!punish.didKill || !last) continue;
@@ -337,7 +352,7 @@ function analyze(file, options) {
     }
   }
 
-  const tech = new Set(options.sequence ? [] : options.types.filter((t) => TECH_KINDS.includes(t)));
+  const tech = new Set(options.sequence || options.with ? [] : options.types.filter((t) => TECH_KINDS.includes(t)));
   if (tech.size) {
     for (const player of settings.players) {
       const opponent = settings.players.find((p) => p !== player);
@@ -379,12 +394,11 @@ function analyze(file, options) {
   return { combos: stats.combos.length, kos: stats.conversions.filter((c) => c.didKill).length, highlights, kills };
 }
 
-// how unusual a piece of movement tech is, for --sort score: the longer the moonwalk or chain, and the more
-// landing lag an edge cancel saved, the higher
+// how unusual a piece of movement tech is, for --sort score: the longer the moonwalk, and the more landing lag an
+// edge cancel saved, the higher
 function techScore(t) {
   if (t.kind === "moonwalk") return round(t.slide + (t.hitFrame ? 5 : 0));
-  if (t.kind === "edge-cancel") return t.lCancelledLag - t.landingFrames;
-  return round(t.chain * 10 + t.slide / 5 + (t.hitFrame ? 10 : 0));
+  return t.lCancelledLag - t.landingFrames;
 }
 
 // Each scored highlight's place among those of its own kind (100: the best of them), so that a list of several
@@ -508,6 +522,15 @@ function stageIds(list) {
     });
 }
 
+function techList(text) {
+  const asked = [...new Set(text.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean))];
+  const unknown = asked.filter((t) => !TECH_STEPS.includes(t));
+  if (unknown.length || !asked.length) {
+    throw new UsageError(`unknown --with "${unknown.join(",") || text}"; use ${TECH_STEPS.join(" or ")}, or both with a comma`);
+  }
+  return asked;
+}
+
 function sequenceSteps(text) {
   try {
     return parseSequence(text);
@@ -560,6 +583,7 @@ function printTable(rows) {
         `${file.length > 40 ? `${file.slice(0, 39)}…` : file}`,
     );
     if (h.detail) console.log(`${" ".repeat(10)}${h.detail}`);
+    for (const t of h.tech ?? []) console.log(`${" ".repeat(10)}${t.kind} at frame ${t.frame}: ${t.detail}`);
   }
 }
 
@@ -579,6 +603,7 @@ function parseCommandLine() {
         "max-share": { type: "string" },
         "then-hit": { type: "boolean" },
         sequence: { type: "string" },
+        with: { type: "string" },
         attacker: { type: "string" },
         victim: { type: "string" },
         stage: { type: "string" },
@@ -604,9 +629,11 @@ async function main() {
     return 0;
   }
   const types = highlightTypes(values.type);
-  if (values.sequence !== undefined && types.every((t) => SHORT_KINDS.includes(t))) {
-    throw new UsageError("--sequence looks at the moves of combos and punishes; rare-kill, moonwalk, edge-cancel and " +
-      "wave-chain have none (use --type combo, or another kind with moves)");
+  for (const flag of ["sequence", "with"]) {
+    if (values[flag] !== undefined && types.every((t) => SHORT_KINDS.includes(t))) {
+      throw new UsageError(`--${flag} looks at combos and punishes; rare-kill, moonwalk and edge-cancel aren't ` +
+        "(use --type combo, or another kind with moves)");
+    }
   }
   values.sort ??= types.every((t) => SHORT_KINDS.includes(t)) ? "score" : "damage";
   if (!(values.sort in SORTS)) throw new UsageError(`--sort must be one of: ${Object.keys(SORTS).join(", ")}`);
@@ -618,6 +645,7 @@ async function main() {
     thenHit: Boolean(values["then-hit"]),
     sequence: values.sequence === undefined ? undefined : sequenceSteps(values.sequence),
     sequenceText: values.sequence,
+    with: values.with === undefined ? undefined : techList(values.with),
     minMoves: values["min-moves"] === undefined ? undefined : whole("min-moves", values["min-moves"]),
     maxRepeat: whole("max-repeat", values["max-repeat"], 8) || Infinity,
     minDamage: whole("min-damage", values["min-damage"], 0),

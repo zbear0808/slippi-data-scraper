@@ -36,17 +36,16 @@ It uses `os.availableParallelism`, so it needs Node 18.14 or newer (tested on No
 | `rare-kill` | a KO with a move that character seldom kills with: at most 1% of its KOs in the games scanned, or `--max-share PCT` | 697 |
 | `moonwalk` | sliding backward through a dash while still facing forward, 6 units or more, with the opponent over 15 units away | 1,294 |
 | `edge-cancel` | an aerial's landing lag cut short by sliding off an edge, sooner than an L-cancel would end it, straight into a hit | 898 |
-| `wave-chain` | 3 or more wavedashes or wavelands in a row, each one starting within 40 frames of the last | 3,024 |
 
 The kinds other than `combo` are punishes (slippi-js's conversions): unlike a combo, a punish goes on while the opponent recovers or is out of stun for up to 45 frames, so it includes the hits that finish an edgeguard or a stock. A moment that is a combo as well as another kind is listed once, over the punish's frames, with all its kinds in `types` (`["zero-to-death", "combo"]`). `--sort kill-percent` puts the lowest KOs first.
 
-The last four are moments of their own, listed on their own frames and not merged with combos, and the frame-by-frame detection is in `tech.mjs`:
+The last three are moments of their own, listed on their own frames and not merged with combos, and the frame-by-frame detection is in `tech.mjs`:
 
 - **rare-kill** counts the last hit of every KO punish, but only where the victim stayed helpless (hitstun, tumble, thrown, dying) from that hit until the stock went: a KO where they got control back and then missed their recovery isn't that move's. Ledge and getup attacks don't count. A character needs 50 such KOs in the games scanned, and the share is counted over those games only, so with `--stage bf` it is how rare the move is on Battlefield. The clip runs from up to 2 s before the last hit to the KO. Puff's down-tilt, down-air and back throw (2 or 3 of her 8,765 KOs each), and Pikachu's back throw (1 of 2,419) are among them.
 - **moonwalk** is the dash moving forward and then backward with the character still facing forward (dash dance momentum goes the other way, backward first). With the opponent close, it could be the two pushing each other, so those are left out. Falcon's are the longest, about 30 units; Yoshi has the most of the five characters here, mostly about 17.
 - **edge-cancel** uses slippi-js's own test, and only keeps the ones the same player follows with a hit within 30 frames, before being hit themselves.
-- **wave-chain** uses slippi-js's test for a wavedash or a waveland, and leaves out ones that slide less than 5 units or off an edge into the air. The longest chains are often both players wavedashing back and forth in neutral; `--then-hit` keeps only the ones straight into a hit (also for moonwalk).
-- They have no `moves` or `damage` (0), so `--min-moves`, `--max-repeat` and `--min-damage` don't apply. Instead they have `score` (rarest kill, longest slide or chain, most landing lag saved), `percentile` (the score's place among that kind, 100 the best) and `detail`, which says what happened. With only these kinds asked for, `--sort` defaults to `score`, which ranks by percentile so a mix of kinds takes the best of each in turn. Their clips are padded by 30 frames on each side, not 90 and 60.
+- `--then-hit` keeps only the moonwalks that go straight into a hit.
+- They have no `moves` or `damage` (0), so `--min-moves`, `--max-repeat` and `--min-damage` don't apply. Instead they have `score` (rarest kill, longest slide, most landing lag saved), `percentile` (the score's place among that kind, 100 the best) and `detail`, which says what happened. With only these kinds asked for, `--sort` defaults to `score`, which ranks by percentile so a mix of kinds takes the best of each in turn. Their clips are padded by 30 frames on each side, not 90 and 60.
 - Checked by rendering: the longest Falcon moonwalk, a Yoshi moonwalk into a hit, a Puff edge cancel off a Battlefield platform into a hit on Ganondorf, a Pikachu one on Marth, a Puff down-tilt KO on Falco at the ledge and a Puff forward-tilt KO on Falco, all do what `detail` says. One edge cancel that wasn't (the opponent hit first) is what the "before being hit" rule is for.
 
 How they were checked: for 150 random entries of each kind, the replay's own frame data (not slippi-js) was read back: the victim loses a stock over the frames, is at 0% before a zero-to-death, at 60% or less at an early kill, past the ledge at the start of an edgeguard and never standing on the stage until the KO, and the comeback's winner really was 2 stocks behind. All 600 passed. The ledges are the ones AlphaSolveVideo's `tools/logo-stage/stagedata.py` reads from the stage files on the ISO.
@@ -56,6 +55,22 @@ Things to know:
 - A KO is the moment the stock is lost, and in Melee that comes after the opponent flies off the screen: half of these KOs come within 1.4 s of the last hit, and 85% within 3 s. The 60 frames after the KO that the clip keeps (`--pad-after`) show the death and a bit more.
 - A punish ends 45 frames after the opponent gets control back, so an edgeguard can include a recovery attempt or two between hits: half are under 2.6 s, one in ten is over 5.9 s, and the longest is 28 s. `--max-seconds` keeps them short.
 - Under 20%, an early kill is usually a single hit (57% of them), often long before the KO: about three quarters come more than 1.5 s after the last hit, because the opponent is sent off the stage and doesn't make it back. A third of them are edgeguards too.
+
+### Movement tech in the middle of a combo
+
+`--type moonwalk` and `--type edge-cancel` find the tech on its own, wherever it happens. `--with` finds combos (and the punish kinds) that have it in the middle: done by the player landing the combo, after its first hit and before its last. The clip is the whole combo, padded as usual.
+
+```sh
+node find_highlights.mjs --with moonwalk,edge-cancel                 # either one (419 here)
+node find_highlights.mjs --with moonwalk --attacker falcon,yoshi     # 71 by Falcon, 7 by Yoshi
+node find_highlights.mjs --type all --with edge-cancel --kills-only  # also zero-to-deaths and the rest
+```
+
+- In the 8,844 games here, 336 combos have an edge cancel in the middle (Puff 132, Pikachu 58, Fox and Falco 37 each, Yoshi 22) and 83 a moonwalk (Falcon 71, Yoshi 7). A combo of any length will do; `--min-moves` still applies if given.
+- Each match has `tech`: the kind, the frame it happened on (where the moonwalk's slide ends, or the edge cancel drops off the edge) and what it was.
+- The moonwalk test is the same as for `--type moonwalk`, with the opponent more than 15 units away. Mid-combo that hardly matters: allowing any distance finds the same 83.
+- Checked by rendering: a Puff combo on Fox on Pokémon Stadium bairs, edge cancels off the stage's edge and bairs again; a Falcon combo on Yoshi on Yoshi's Story (up-air, down-air, jabs, down throw, up-smash, forward-air) moonwalks back 16 units on the ground under Yoshi, then jumps and up-airs 30 frames later.
+- For the tech at a particular point among the moves, use `--sequence` with the `moonwalk` and `edge-cancel` steps: `--sequence "edge-cancel,bair"` is a bair straight after an edge cancel (40 of Puff's).
 
 ### Move sequences
 
@@ -67,7 +82,7 @@ node find_highlights.mjs --attacker fox --sequence "uair:weak:falling,shine"   #
 node find_highlights.mjs --sequence "moonwalk,..,fsmash"                       # a moonwalk, then later a forward smash
 ```
 
-- A step is a move (`uair`, `fthrow`, `down-b`, or a group: `aerial`, `throw`, `any`), `shine` (Fox's or Falco's down-b), `waveshine` (a shine wavedashed out of), or `moonwalk`. Steps next to each other are back to back; `..` allows anything, or nothing, in between; `STEP*N` is N in a row.
+- A step is a move (`uair`, `fthrow`, `down-b`, or a group: `aerial`, `throw`, `any`), `shine` (Fox's or Falco's down-b), `waveshine` (a shine wavedashed out of), `moonwalk` or `edge-cancel`. Steps next to each other are back to back; `..` allows anything, or nothing, in between; `STEP*N` is N in a row.
 - Modifiers: `:weak` / `:strong` (an aerial's hits all came from a weaker hitbox window, or one from its strongest, by slippi-js's frame data: Fox's up-air kicks 5% on its frames 8-9 and 13% on 11-14), `:falling` / `:rising` (the attacker was moving down or up into the first hit), and `:wd` (wavedashed out of it).
 - With `--sequence`, a combo of any length will do. Each match has `sequence` and `sequenceFrames` (the frame of each step).
 - Checked: a `waveshine*2` clip rendered shows Fox shining Yoshi, jumping and wavedashing out, twice. Of 650 Fox up-airs, the ones called weak dealt at most 5% on the first hit, and the strong ones mostly 13%.
@@ -124,13 +139,14 @@ Each entry in the JSON file looks like this:
 ./make_clip.py --type edgeguard --attacker puff,kirby --stage bf,dl                         # an edgeguard
 ./make_clip.py --type comeback,zero-to-death --characters-only --animelee                   # a comeback or a whole stock
 ./make_clip.py --type moonwalk,edge-cancel --attacker yoshi,pikachu --then-hit --keep-background  # movement tech
+./make_clip.py --with moonwalk,edge-cancel --attacker puff,pikachu --keep-background       # a combo with it in the middle
 ./make_clip.py --type rare-kill --attacker puff --max-share 0.3 --stage bf,dl               # a KO with a move Puff seldom kills with
 ./make_clip.py --attacker pikachu --kills-only --dry-run       # say which combo and the command, but don't render
 ```
 
 It needs `npm install` here (slippi-js, for the combos), Python 3.9 or newer, and the AlphaSolveVideo repo next to this one (or `--alphasolve DIR` / `$ALPHASOLVE_DIR`) with what `slp2video` needs: the headless Dolphin build and a Melee ISO; Blender for `--model` and `--crt`; the Animelee ISO for `--animelee`.
 
-- **Which highlight.** `--type` picks the kind (above; default `combo`), `--kill-percent` the early-kill line, `--max-share` how rare a rare kill is, and `--then-hit` keeps only moonwalks and wave chains that go straight into a hit. `--kills-only` keeps only combos that end in a KO. `--attacker`, `--victim`, `--stage`, `--min-moves`, `--max-repeat`, `--min-damage`, `--min-seconds`, `--max-seconds`, `--pad-before` and `--pad-after` mean what they do for `find_highlights.mjs`. `--seed N` makes the random pick repeatable.
+- **Which highlight.** `--type` picks the kind (above; default `combo`), `--kill-percent` the early-kill line, `--max-share` how rare a rare kill is, `--then-hit` keeps only moonwalks that go straight into a hit, `--with` combos with a moonwalk or edge cancel in the middle, and `--sequence` combos by their moves. `--kills-only` keeps only combos that end in a KO. `--attacker`, `--victim`, `--stage`, `--min-moves`, `--max-repeat`, `--min-damage`, `--min-seconds`, `--max-seconds`, `--pad-before` and `--pad-after` mean what they do for `find_highlights.mjs`. `--seed N` makes the random pick repeatable.
 - **How it looks.** Every other option goes to `slp2video` unchanged: `--characters-only` (or `--hide-stage`), `--keep-background`, `--model FILE` or `--model logo`, `--animelee`, `--static-camera`, `--crt` and its `--crt-*` options, `--bg-color`, `--format mov|mp4`, `--scale`, `--hud`/`--no-hud`, `--shy-guy-sprite`, `-o FILE` and the rest (`python3 ../AlphaSolveVideo/tools/slp2video/slp2video.py --help`). Options after a lone `--` go on to `slp2alpha render`.
 - **Only combos it can render that way.** With the stage drawn (the default), only Battlefield and Dream Land, the stages whose background can be removed; with `--shy-guy-sprite`, Yoshi's Story; with `--model`, the six legal stages; with `--characters-only` or `--keep-background`, any stage. Of the 508 KO combos by the five characters here, 171 are on Battlefield or Dream Land.
 - **Checked first.** The options are checked with `slp2video`'s own rules, and Blender, the model, the CRT renderer and the ISOs are looked for, before anything is scanned or rendered.
