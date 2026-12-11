@@ -136,7 +136,7 @@ def concat(sv, parts, out: Path):
     for i, (video, frames) in enumerate(parts):
         inputs += ["-i", str(video)]
         graph.append(f"[{i}:v]format=rgba,settb=1/{FPS},setpts=N,tpad=stop_mode=clone:stop=5,"
-                     f"trim=end_frame={frames},setpts=N[v{i}]")
+                     f"trim=end_frame={frames},setpts=N,setsar=1[v{i}]")
     graph.append("".join(f"[v{i}]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=0,fps={FPS}[out]")
     head = [ffmpeg, "-nostdin", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(graph), "-map", "[out]",
             "-r", str(FPS)]
@@ -147,8 +147,9 @@ def concat(sv, parts, out: Path):
     else:
         raise mc.Fail(f"ffmpeg concat failed:\n{done.stderr[-600:]}")
     preview = out.with_suffix(".mp4")
-    subprocess.run([ffmpeg, "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", f"color=c=black:r={FPS}",
-                    "-i", str(out), "-filter_complex", "[0][1]scale2ref[bg][fg];[bg][fg]overlay=shortest=1,format=yuv420p",
+    # setsar=1: the picture is already 16:9 (or 73:60) in square pixels; nothing should squeeze it on playback
+    subprocess.run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(out), "-filter_complex",
+                    "[0]split[a][b];[a]drawbox=c=black:t=fill[bg];[bg][b]overlay,setsar=1,format=yuv420p",
                     "-c:v", "libx264", "-crf", "16", "-preset", "medium", str(preview)], check=True)
     return preview
 
