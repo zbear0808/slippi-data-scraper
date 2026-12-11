@@ -136,7 +136,9 @@ def concat(sv, parts, out: Path):
     inputs, graph = [], []
     for i, (video, frames) in enumerate(parts):
         inputs += ["-i", str(video)]
-        graph.append(f"[{i}:v]format=rgba,settb=1/{FPS},setpts=N,tpad=stop_mode=clone:stop=5,"
+        # the renders leave the colour space unset, which ffmpeg 9 on Linux won't convert; they are BT.709
+        graph.append(f"[{i}:v]setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,"
+                     f"format=yuva444p10le,settb=1/{FPS},setpts=N,tpad=stop_mode=clone:stop=5,"
                      f"trim=end_frame={frames},setpts=N,setsar=1[v{i}]")
     graph.append("".join(f"[v{i}]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=0,fps={FPS}[out]")
     head = [ffmpeg, "-nostdin", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(graph), "-map", "[out]",
@@ -155,6 +157,13 @@ def concat(sv, parts, out: Path):
     return preview
 
 
+def look_matches(video: Path, cmd) -> bool:
+    """Whether a render's name has this command's look: slp2video names its output after the options."""
+    name = video.name
+    return (("animelee" in name) == ("--animelee" in cmd) and ("widescreen" in name) == ("--widescreen" in cmd)
+            and ("shy guy sprite" in name) == ("--shy-guy-sprite" in cmd))
+
+
 def reusable(folders, p):
     """A clip rendered before with the same replay, frames and options, from another montage's montage.json."""
     def key(cmd):
@@ -164,11 +173,19 @@ def reusable(folders, p):
     want = key(p["command"])
     for folder in folders:
         doc = Path(folder).expanduser() / "montage.json"
-        if not doc.exists():
+        if not doc.exists():  # an older run that stopped before writing it: go by the clip's folder name
+            movs = sorted((Path(folder).expanduser() / p["dir"].name).glob("*.mov"))
+            if movs and look_matches(movs[0], p["command"]):
+                return movs[0]
             continue
         for clip in json.loads(doc.read_text())["clips"]:
-            if key(clip["command"]) == want and Path(clip["video"]).exists():
+            if key(clip["command"]) != want:
+                continue
+            if clip.get("video") and Path(clip["video"]).exists():
                 return Path(clip["video"])
+            movs = sorted(Path(clip["dir"]).glob("*.mov")) if clip.get("dir") else []
+            if movs:  # rendered by a run that stopped before the end
+                return movs[0]
     return None
 
 
@@ -213,6 +230,16 @@ def run(args, forwarded, passthrough):
         return 0
 
     folder.mkdir(parents=True)
+    record = folder / "montage.json"
+
+    def write_record():
+        record.write_text(json.dumps({
+            "bpm": str(args.bpm), "fps": FPS, "tailBeats": str(args.tail_beats), "seed": args.seed,
+            "clips": [{**{k: v for k, v in p.items() if k not in ("dir", "video")}, "dir": str(p["dir"]),
+                       "video": str(p["video"]) if p.get("video") else None} for p in plan],
+        }, indent=2, default=str) + "\n")
+
+    write_record()  # first the plan, so a run that fails can be picked up with --reuse
     parts = []
     for i, p in enumerate(plan, 1):
         print(f"\n=== clip {i}/{len(plan)} ===", file=sys.stderr)
@@ -231,13 +258,11 @@ def run(args, forwarded, passthrough):
             raise mc.Fail(f"slp2video failed on clip {i} (exit code {code}); the others are in {folder}")
         p["video"] = movs[0]
         parts.append((movs[0], p["frames"]))
+        write_record()
     out = folder / f"montage {args.bpm} bpm.mov"
     preview = concat(video.sv, parts, out)
-    (folder / "montage.json").write_text(json.dumps({
-        "bpm": str(args.bpm), "fps": FPS, "tailBeats": str(args.tail_beats), "seed": args.seed,
-        "clips": [{**{k: v for k, v in p.items() if k not in ("dir", "video")}, "video": str(p["video"])} for p in plan],
-    }, indent=2, default=str) + "\n")
-    print(f"\n{out}\n{preview}\n{folder / 'montage.json'}", file=sys.stderr)
+    write_record()
+    print(f"\n{out}\n{preview}\n{record}", file=sys.stderr)
     return 0
 
 
