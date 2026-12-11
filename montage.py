@@ -8,7 +8,8 @@
 Defaults: KO combos by Kirby, Jigglypuff, Yoshi or Pichu on the six legal stages, rendered by slp2video in 16:9 as Animelee
 fighters on the gudemami logo stage (--model logo --animelee), no CRT, with the heart as the Shy Guys' sprite on
 Yoshi's Story. Each clip is the shortest allowed length (--beats, 8 first) that holds the whole combo; it ends
---tail-beats after the KO, so every cut lands on a beat. Options this script doesn't know go to slp2video.
+--tail-beats after the KO, so every cut lands on a beat. Options this script doesn't know go to slp2video, after
+the defaults (e.g. --scale 3 for 2560x1440).
 """
 
 from __future__ import annotations
@@ -175,7 +176,7 @@ def run(args, forwarded, passthrough):
     allowed = lengths(args.beats)
     root = Path(args.alphasolve or mc.os.environ.get("ALPHASOLVE_DIR") or mc.DEFAULT_ALPHASOLVE).expanduser().resolve()
     sprite = Path(args.shy_guy_sprite).expanduser().resolve()
-    look = forwarded or DEFAULT_LOOK
+    look = DEFAULT_LOOK + forwarded
     video = mc.Video(mc.load_slp2video(root), mc.absolute_child_paths(look), passthrough)
     video.check_tools()
     finder = ["--kills-only", "--attacker", args.attacker, "--stage", args.stage]
