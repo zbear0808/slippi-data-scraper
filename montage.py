@@ -17,6 +17,7 @@ import argparse
 import json
 import random
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -42,6 +43,8 @@ def build_parser():
     g.add_argument("--min-damage", type=mc.count, metavar="N")
     g.add_argument("--clips", type=int, default=8, help="how many clips (default 8)")
     g.add_argument("--seed", type=int, help="make the pick repeatable")
+    g.add_argument("--exclude", action="append", default=[], metavar="REPLAY",
+                   help="leave out this replay (its file name, with or without .slp; repeatable)")
     t = p.add_argument_group("timing")
     t.add_argument("--bpm", type=Fraction, default=Fraction(140), help="tempo (default 140)")
     t.add_argument("--beats", default="8,12,16",
@@ -55,6 +58,9 @@ def build_parser():
     o.add_argument("--name", help="the montage's folder name (default: the time)")
     o.add_argument("--data", default=str(mc.HERE / "data"))
     o.add_argument("--alphasolve", metavar="DIR", help="the AlphaSolveVideo repo (main branch)")
+    o.add_argument("--reuse", metavar="DIR", action="append", default=[],
+                   help="a montage folder whose clips are copied instead of rendered again, where the replay, the "
+                        "frames and the slp2video command are the same (repeatable)")
     o.add_argument("--rescan", action="store_true")
     o.add_argument("--dry-run", action="store_true")
     return p
@@ -147,6 +153,23 @@ def concat(sv, parts, out: Path):
     return preview
 
 
+def reusable(folders, p):
+    """A clip rendered before with the same replay, frames and options, from another montage's montage.json."""
+    def key(cmd):
+        cmd = list(cmd)
+        i = cmd.index("--out-dir")
+        return cmd[:i] + cmd[i + 2:]
+    want = key(p["command"])
+    for folder in folders:
+        doc = Path(folder).expanduser() / "montage.json"
+        if not doc.exists():
+            continue
+        for clip in json.loads(doc.read_text())["clips"]:
+            if key(clip["command"]) == want and Path(clip["video"]).exists():
+                return Path(clip["video"])
+    return None
+
+
 def run(args, forwarded, passthrough):
     allowed = lengths(args.beats)
     root = Path(args.alphasolve or mc.os.environ.get("ALPHASOLVE_DIR") or mc.DEFAULT_ALPHASOLVE).expanduser().resolve()
@@ -160,6 +183,8 @@ def run(args, forwarded, passthrough):
             finder += [flag, str(value)]
     combos = [c for c in mc.find_combos(Path(args.data).expanduser().resolve(), finder, args.rescan)
               if c.get("didKill") and video.fits(c.get("stageId"))]
+    excluded = {Path(e).stem for e in args.exclude}
+    combos = [c for c in combos if Path(c["file"]).stem not in excluded]
     chosen = pick(combos, args.clips, allowed, args)
     if not chosen:
         raise mc.Fail(f"none of the {len(combos)} KO combos fit {allowed} beats at {args.bpm} bpm")
@@ -190,6 +215,14 @@ def run(args, forwarded, passthrough):
     for i, p in enumerate(plan, 1):
         print(f"\n=== clip {i}/{len(plan)} ===", file=sys.stderr)
         p["dir"].mkdir()
+        old = reusable(args.reuse, p)
+        if old:
+            print(f"reusing {old}", file=sys.stderr)
+            copy = p["dir"] / old.name
+            shutil.copy2(old, copy)
+            p["video"] = copy
+            parts.append((copy, p["frames"]))
+            continue
         code, outputs = mc.run_slp2video(p["command"])
         movs = [o for o in outputs if o.suffix == ".mov"] or sorted(p["dir"].glob("*.mov"))
         if code or not movs:
