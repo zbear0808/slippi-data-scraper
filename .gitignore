@@ -1,4 +1,4 @@
-data/
+data
 .venv/
 node_modules/
 highlights.json
@@ -6,3 +6,4 @@ cache/
 clips/
 montages/
 montages-*.log
+__pycache__/
