@@ -5,7 +5,7 @@
     ./montage.py --clips 12 --bpm 120 --seed 3
     ./montage.py --beats 8,16 --tail-beats 0.5 --dry-run # only say which combos and where the cuts are
 
-Defaults: KO combos by Kirby, Jigglypuff, Yoshi or Pichu on the six legal stages, rendered by slp2video as Animelee
+Defaults: KO combos by Kirby, Jigglypuff, Yoshi or Pichu on the six legal stages, rendered by slp2video in 16:9 as Animelee
 fighters on the gudemami logo stage (--model logo --animelee), no CRT, with the heart as the Shy Guys' sprite on
 Yoshi's Story. Each clip is the shortest allowed length (--beats, 8 first) that holds the whole combo; it ends
 --tail-beats after the KO, so every cut lands on a beat. Options this script doesn't know go to slp2video.
@@ -27,7 +27,7 @@ import make_clip as mc
 
 FPS = 60  # slp2video labels its videos exactly 60 fps
 HEART = Path("~/Documents/Blender/CRT_Project/assets/shared/gudemami/gudemami_heart.png")
-DEFAULT_LOOK = ["--model", "logo", "--animelee"]
+DEFAULT_LOOK = ["--model", "logo", "--animelee", "--widescreen"]
 FIRST_PLAYABLE = 0  # frame 0 is "GO"; earlier frames are the countdown
 
 
