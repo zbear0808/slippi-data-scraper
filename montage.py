@@ -37,7 +37,8 @@ def build_parser():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("which combos")
-    g.add_argument("--attacker", default="kirby,puff,yoshi,pichu", help="(default: kirby,puff,yoshi,pichu)")
+    g.add_argument("--attacker", default="kirby,puff,yoshi,pichu",
+                   help="(default: kirby,puff,yoshi,pichu; any for every character)")
     g.add_argument("--victim", metavar="NAMES")
     g.add_argument("--stage", default="bf,dl,fd,ps,fod,ys", help="(default: the six legal stages)")
     g.add_argument("--min-moves", type=mc.count, metavar="N")
@@ -46,6 +47,8 @@ def build_parser():
     g.add_argument("--seed", type=int, help="make the pick repeatable")
     g.add_argument("--exclude", action="append", default=[], metavar="REPLAY",
                    help="leave out this replay (its file name, with or without .slp; repeatable)")
+    g.add_argument("--not-from", action="append", default=[], metavar="DIR",
+                   help="leave out every replay a montage folder used (its montage.json; repeatable)")
     t = p.add_argument_group("timing")
     t.add_argument("--bpm", type=Fraction, default=Fraction(140), help="tempo (default 140)")
     t.add_argument("--beats", default="8,12,16",
@@ -54,6 +57,8 @@ def build_parser():
                    help="how long after the KO each clip cuts (default 1 beat)")
     t.add_argument("--lead-frames", type=int, default=20, help="at least this many frames before the first hit")
     o = p.add_argument_group("output")
+    o.add_argument("--no-default-look", action="store_true",
+                   help=f"don't start from {' '.join(DEFAULT_LOOK)}: only the slp2video options given")
     o.add_argument("--shy-guy-sprite", default=str(HEART), help="Yoshi's Story's Shy Guys (default: the heart)")
     o.add_argument("--out-dir", default=str(mc.HERE / "montages"), help="(default: montages/)")
     o.add_argument("--name", help="the montage's folder name (default: the time)")
@@ -193,16 +198,23 @@ def run(args, forwarded, passthrough):
     allowed = lengths(args.beats)
     root = Path(args.alphasolve or mc.os.environ.get("ALPHASOLVE_DIR") or mc.DEFAULT_ALPHASOLVE).expanduser().resolve()
     sprite = Path(args.shy_guy_sprite).expanduser().resolve()
-    look = DEFAULT_LOOK + forwarded
+    look = ([] if args.no_default_look else DEFAULT_LOOK) + forwarded
     video = mc.Video(mc.load_slp2video(root), mc.absolute_child_paths(look), passthrough)
     video.check_tools()
-    finder = ["--kills-only", "--attacker", args.attacker, "--stage", args.stage]
+    finder = ["--kills-only", "--stage", args.stage]
+    if args.attacker.lower() not in ("any", "all", ""):
+        finder += ["--attacker", args.attacker]
     for flag, value in (("--victim", args.victim), ("--min-moves", args.min_moves), ("--min-damage", args.min_damage)):
         if value is not None:
             finder += [flag, str(value)]
     combos = [c for c in mc.find_combos(Path(args.data).expanduser().resolve(), finder, args.rescan)
               if c.get("didKill") and video.fits(c.get("stageId"))]
     excluded = {Path(e).stem for e in args.exclude}
+    for folder in args.not_from:
+        doc = Path(folder).expanduser() / "montage.json"
+        if not doc.exists():
+            raise mc.Fail(f"--not-from: no montage.json in {folder}")
+        excluded |= {Path(c["combo"]["file"]).stem for c in json.loads(doc.read_text())["clips"]}
     combos = [c for c in combos if Path(c["file"]).stem not in excluded]
     chosen = pick(combos, args.clips, allowed, args)
     if not chosen:
